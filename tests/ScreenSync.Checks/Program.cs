@@ -260,7 +260,8 @@ foreach (var game in new[] { RacingGame.AssettoCorsa, RacingGame.Competizione })
     gv.Write(game == RacingGame.AssettoCorsa ? 268 : 1224, (int)RaceFlag.Yellow);
     sv.Write(412, 8750); var carBytes = System.Text.Encoding.Unicode.GetBytes("engine_stop_car\0"); sv.WriteArray(68, carBytes, 0, carBytes.Length);
     long engineTime = 0; int enginePacket = 0;
-    using var engineSource = new GameTelemetry(() => (game, "engine-run", false), () => engineTime, enginePrefix);
+    var engineDetected = (Game: game, Key: "engine-run", Ambiguous: false);
+    using var engineSource = new GameTelemetry(() => engineDetected, () => engineTime, enginePrefix);
     var engineOutput = new SimulatedOutput();
     using var engineIntegration = new GameIntegrationController(new() { Host = "unused.invalid" }, _ => { }, engineSource, (_, _) => Task.FromResult<IWledOutput>(engineOutput));
     async Task EngineStep(int rpm, int maximum)
@@ -274,17 +275,139 @@ foreach (var game in new[] { RacingGame.AssettoCorsa, RacingGame.Competizione })
     await EngineStep(0, 8750);
     var zero = engineIntegration.Snapshot();
     Check(zero.State == "LIVE" && zero.Enabled && zero.Preview.Take(60).All(c => c == default) && zero.Preview.Skip(60).Any(c => c.R > 0), $"{game}: zero RPM keeps flags active and integration armed");
+    int stallBegins = engineOutput.Begins, stallRestores = engineOutput.Restores;
+    var stallStates = new List<string>();
+    for (int sample = 0; sample < 20; sample++)
+    {
+        await EngineStep(sample % 3 == 0 ? -120 : 80, 8750);
+        stallStates.Add(engineIntegration.Snapshot().State);
+    }
+    Check(stallStates.All(state => state == "LIVE") && engineOutput.Begins == stallBegins && engineOutput.Restores == stallRestores,
+        $"{game}: stalled RPM oscillating around zero must keep one WLED session without restore flashes (states: {string.Join(",", stallStates)}; acquisitions {engineOutput.Begins - stallBegins}, restores {engineOutput.Restores - stallRestores})");
     await EngineStep(0, 0);
     var transient = engineIntegration.Snapshot();
-    Check(transient.State == "WAITING" && transient.Enabled && !transient.RestorePending && !engineOutput.HasSavedState,
-        $"{game}: temporarily unavailable car data must wait and restore, not enter ERROR and disable integration (actual: {transient.State}, {transient.Message})");
+    Check(transient.State == "LIVE" && transient.Enabled && engineOutput.HasSavedState && engineOutput.Restores == stallRestores && transient.Preview.Take(60).All(c => c == default),
+        $"{game}: one invalid sample holds WLED ownership with RPM dark instead of restoring");
+    engineTime += 1000; await EngineStep(0, 0);
+    Check(engineIntegration.Snapshot().State == "WAITING" && engineIntegration.Snapshot().Enabled && !engineOutput.HasSavedState,
+        $"{game}: sustained invalid data restores after the bounded one-second grace period");
     await EngineStep(0, 8750); await EngineStep(0, 8750);
     Check(engineIntegration.Snapshot().State == "LIVE" && engineIntegration.Snapshot().Enabled, $"{game}: valid zero-RPM telemetry resumes without manual Start");
     await EngineStep(3000, 8750);
     Check(engineIntegration.Snapshot().State == "LIVE", $"{game}: restarting the engine continues the same enabled integration");
+    gv.Write(4, 3); await EngineStep(0, 0);
+    Check(engineIntegration.Snapshot().State == "WAITING" && !engineOutput.HasSavedState, $"{game}: explicit pause bypasses bad-sample grace and restores immediately");
+    gv.Write(4, 2); await EngineStep(3000, 8750);
+    Check(engineIntegration.Snapshot().State == "LIVE", $"{game}: unpausing resumes after invalid telemetry without resetting mappings");
+    engineDetected = (RacingGame.Auto, "", false); engineTime += 500; await EngineStep(0, 0);
+    Check(!engineOutput.HasSavedState && engineIntegration.Snapshot().State == "WAITING", $"{game}: game exit never reuses the cached live frame");
     engineIntegration.Stop(); await engineIntegration.StepAsync();
 }
+// Structured logging stays sparse even when the game produces a noisy stall.
+var capturedLogs = new CapturingLogSink();
+using (var diagnosticLogger = new Serilog.LoggerConfiguration().MinimumLevel.Debug().WriteTo.Sink(capturedLogs).CreateLogger())
+{
+    long diagnosticTime = 0;
+    var diagnostics = new TelemetryDiagnostics(diagnosticLogger, () => diagnosticTime);
+    var sample = new TelemetryRead("logging-run", true, raceFrame, "Live driving");
+    for (int i = 0; i < 300; i++)
+    {
+        diagnosticTime = i * 33;
+        diagnostics.Issue("NegativeEngineRpm", -120, 8750, 2, 2);
+        diagnostics.Observe(sample, RacingGame.AssettoCorsa);
+    }
+    Check(capturedLogs.Events.Count(e => e.Level == Serilog.Events.LogEventLevel.Warning) == 1, "Three hundred stalled-engine anomalies produce one warning within ten seconds");
+    Check(capturedLogs.Events.Count(e => e.Level == Serilog.Events.LogEventLevel.Debug) <= 10, "Opt-in debug telemetry is sampled at most once per second");
+    diagnosticTime = 10000; diagnostics.Issue("NegativeEngineRpm", -80, 8750, 2, 2);
+    var warning = capturedLogs.Events.Last(e => e.Level == Serilog.Events.LogEventLevel.Warning);
+    Check((long)((Serilog.Events.ScalarValue)warning.Properties["IssueCount"]).Value! == 300, "The next warning aggregates suppressed anomalies instead of losing their count");
+    diagnosticTime = 11000; diagnostics.Observe(sample, RacingGame.AssettoCorsa);
+    Check(capturedLogs.Events.Count(e => e.MessageTemplate.Text.StartsWith("Telemetry anomaly episode ended")) == 1, "Telemetry recovery logs one summary after a stable second");
+}
+capturedLogs.Events.Clear();
+var previousLogger = Serilog.Log.Logger;
+using (var stateLogger = new Serilog.LoggerConfiguration().WriteTo.Sink(capturedLogs).CreateLogger())
+{
+    Serilog.Log.Logger = stateLogger;
+    try
+    {
+        var logSource = new SimulatedTelemetry { Value = new("log-run", true, raceFrame, "Live driving") };
+        var logOutput = new SimulatedOutput();
+        using var loggedIntegration = new GameIntegrationController(new(), _ => { }, logSource, (_, _) => Task.FromResult<IWledOutput>(logOutput));
+        loggedIntegration.Start();
+        for (int i = 0; i < 200; i++) await loggedIntegration.StepAsync();
+        Check(capturedLogs.Events.Count(e => e.MessageTemplate.Text.StartsWith("Output state changed")) == 2, "Two hundred lighting frames log only WAITING and LIVE transitions");
+        loggedIntegration.Stop(); await loggedIntegration.StepAsync();
+        Check(capturedLogs.Events.Any(e => e.Properties.TryGetValue("Output", out var outputProperty) && outputProperty.ToString() == "\"GameIntegration\""), "Structured output properties distinguish Game Integration from Ambient Lighting");
+    }
+    finally { Serilog.Log.Logger = previousLogger; }
+}
+
+// Test the real Seq sink via an HTTP handler: no real endpoint or user key is used.
+string loggingFolder = Path.Combine(Path.GetTempPath(), $"ScreenSync.LoggingChecks.{Guid.NewGuid():N}");
+Directory.CreateDirectory(loggingFolder);
+try
+{
+    const string fakeIngestionKey = "test-ingestion-key";
+    using var seqHandler = new FakeSeqHandler(fakeIngestionKey);
+    var seqLogger = AppLogging.CreateLogger(loggingFolder, fakeIngestionKey, handler: seqHandler);
+    try
+    {
+        seqLogger.Information("Logging integration check {ProbeId}", "logging-check");
+        await seqHandler.RequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Hold the server response, then fill beyond the configured queue size.
+        // Logging must still return without waiting for Seq or the file sink.
+        await Task.Run(() => { for (int i = 0; i < 3000; i++) seqLogger.Information("Buffered check {Index}", i); }).WaitAsync(TimeSpan.FromSeconds(2));
+        Check(!seqHandler.Release.Task.IsCompleted, "Lighting-thread log calls complete while Seq is stalled and its bounded queue is full");
+    }
+    finally
+    {
+        seqHandler.Release.TrySetResult();
+        await seqLogger.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    Check(seqHandler.CorrectAuthentication && seqHandler.CorrectEndpoint, $"Seq sink uses the configured HTTPS ingestion endpoint and API-key header (auth: {seqHandler.CorrectAuthentication}; endpoint: {seqHandler.LastEndpoint})");
+    Check(seqHandler.Payload.Contains("logging-check") && seqHandler.Payload.Contains("ScreenSync") && !seqHandler.Payload.Contains(fakeIngestionKey), "Seq events carry application context without including the ingestion key in the payload");
+    string localLogs = string.Join("\n", Directory.GetFiles(loggingFolder, "*.jsonl").Select(File.ReadAllText));
+    Check(localLogs.Contains("logging-check") && !localLogs.Contains(fakeIngestionKey), "The asynchronous local fallback receives events without writing the ingestion key");
+}
+finally
+{
+    // Only files in this freshly created, unique test folder; no recursive delete.
+    foreach (string logFile in Directory.GetFiles(loggingFolder)) File.Delete(logFile);
+    Directory.Delete(loggingFolder);
+}
 Console.WriteLine($"{count} checks passed.");
+
+sealed class CapturingLogSink : Serilog.Core.ILogEventSink
+{
+    public List<Serilog.Events.LogEvent> Events { get; } = [];
+    public void Emit(Serilog.Events.LogEvent logEvent) => Events.Add(logEvent);
+}
+sealed class FakeSeqHandler(string expectedKey) : HttpMessageHandler
+{
+    public TaskCompletionSource RequestStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public bool CorrectAuthentication { get; private set; } = true;
+    public bool CorrectEndpoint { get; private set; } = true;
+    public string Payload { get; private set; } = "";
+    public string LastEndpoint { get; private set; } = "";
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        CorrectAuthentication &= request.Headers.TryGetValues("X-Seq-ApiKey", out var values) && values.Single() == expectedKey;
+        LastEndpoint = request.RequestUri!.GetLeftPart(UriPartial.Path);
+        CorrectEndpoint &= request.RequestUri!.Scheme == "https" && request.RequestUri.Host == "logging.steinjonker.nl" && request.RequestUri.AbsolutePath == "/api/events/raw";
+        var data = await request.Content!.ReadAsByteArrayAsync(token);
+        if (request.Content.Headers.ContentEncoding.Contains("gzip"))
+        {
+            using var compressed = new System.IO.Compression.GZipStream(new MemoryStream(data), System.IO.Compression.CompressionMode.Decompress);
+            using var reader = new StreamReader(compressed); Payload += await reader.ReadToEndAsync(token);
+        }
+        else Payload += System.Text.Encoding.UTF8.GetString(data);
+        RequestStarted.TrySetResult();
+        await Release.Task.WaitAsync(token);
+        return new(HttpStatusCode.Created) { Content = new StringContent("{}") };
+    }
+}
 
 sealed class SimulatedTelemetry : ITelemetrySource
 {

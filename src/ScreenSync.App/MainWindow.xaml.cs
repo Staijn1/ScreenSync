@@ -6,6 +6,7 @@ using System.Windows.Media.Imaging;
 using ScreenSync.App.Capture;
 using ScreenSync.App.Services;
 using ScreenSync.Core;
+using Serilog;
 
 namespace ScreenSync.App;
 
@@ -20,6 +21,9 @@ public partial class MainWindow : Window
     private bool _initialized, _connecting, _running, _allowClose, _closing, _restoreFailed;
     private int _pendingReport;
     private bool _ambientLive, _ambientError;
+    private readonly ILogger _log = Log.ForContext<MainWindow>().ForContext("Output", "AmbientLighting");
+    private string? _loggedState;
+    private long _nextDebugAt;
 
     public MainWindow()
     {
@@ -52,7 +56,9 @@ public partial class MainWindow : Window
         StartButton.IsEnabled = !_connecting && (_restoreFailed || _running || (_device is not null && _settings.Region.IsValid));
         StartButton.Content = _restoreFailed ? "Retry restoration" : _running ? "■  Stop lighting" : "▶  Start lighting";
         StatusText.Text = _restoreFailed ? "● Restoration pending" : _running ? "● Lighting active" : _device is not null ? "● Ready to drive" : "● Ready to configure";
-        SetIndicator(AmbientLive, _restoreFailed || _ambientError ? "ERROR" : _ambientLive ? "LIVE" : _running ? "WAITING" : "OFF");
+        string state = _restoreFailed || _ambientError ? "ERROR" : _ambientLive ? "LIVE" : _running ? "WAITING" : "OFF";
+        SetIndicator(AmbientLive, state);
+        if (_loggedState != state) { _log.Information("Output state changed from {PreviousState} to {State}", _loggedState, state); _loggedState = state; }
         if (_closing) ConnectButton.IsEnabled = SelectButton.IsEnabled = StartButton.IsEnabled = false;
         RefreshSidebar();
     }
@@ -64,14 +70,14 @@ public partial class MainWindow : Window
         DeviceText.Text = "Connecting…";
         try
         {
-            _device = await WledDevice.ConnectAsync(HostBox.Text, _lifetime.Token);
+            _device = await WledDevice.ConnectAsync(HostBox.Text, _lifetime.Token, "AmbientLighting");
             _ambientError = false;
             DeviceText.Text = $"{_device.Name} · {_device.LedCount:N0} LEDs";
             SidebarDevice.Text = DeviceText.Text;
             Message("Connected. WLED is unchanged until you start lighting.");
             SaveSettings();
         }
-        catch (Exception ex) { _ambientError = true; DeviceText.Text = "Not connected"; SidebarDevice.Text = "WLED · disconnected"; Message($"Connection failed: {ex.Message}", true); }
+        catch (Exception ex) { _log.Error(ex, "WLED connection failed"); _ambientError = true; DeviceText.Text = "Not connected"; SidebarDevice.Text = "WLED · disconnected"; Message($"Connection failed: {ex.Message}", true); }
         finally { _connecting = false; RefreshControls(); }
     }
 
@@ -122,9 +128,10 @@ public partial class MainWindow : Window
     {
         if (_closing) return;
         if (_restoreFailed) { await RetryRestoreAsync(); return; }
-        if (_running) { _sessionCancellation?.Cancel(); StartButton.IsEnabled = false; return; }
+        if (_running) { _log.Information("Output stop requested"); _sessionCancellation?.Cancel(); StartButton.IsEnabled = false; return; }
         if (_device is null || !_settings.Region.IsValid) return;
         SaveSettings();
+        _log.Information("Output start requested; update target {UpdateHz}; brightness {Brightness}; smoothing {SmoothingMs}", _settings.UpdateHz, _settings.Brightness, _settings.SmoothingMs);
         _running = true; _ambientError = false; RefreshControls();
         _sessionCancellation = new();
         _runTask = RunSessionAsync(_device, _sessionCancellation.Token);
@@ -146,12 +153,12 @@ public partial class MainWindow : Window
             await _session.RunAsync(device, new LinearAverageStrategy(), new UniformMapping(), Report, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) { failure = ex.Message; }
+        catch (Exception ex) { _log.Error(ex, "Ambient lighting session failed"); failure = ex.Message; }
         finally
         {
             _session = null;
             try { await device.RestoreAsync(); }
-            catch (Exception ex) { _restoreFailed = true; failure = $"WLED restoration failed: {ex.Message}. Restore the connection and click Retry restoration."; }
+            catch (Exception ex) { _log.Error(ex, "WLED restoration failed"); _restoreFailed = true; failure = $"WLED restoration failed: {ex.Message}. Restore the connection and click Retry restoration."; }
             _running = false;
             _ambientLive = false; _ambientError = failure is not null;
             Message(failure ?? "Lighting stopped. The previous WLED state has been restored.", failure is not null);
@@ -163,12 +170,17 @@ public partial class MainWindow : Window
         if (_device is null) return;
         StartButton.IsEnabled = false;
         try { await _device.RestoreAsync(); _restoreFailed = false; _ambientError = false; Message("Previous WLED state restored."); }
-        catch (Exception ex) { Message($"Restoration still pending: {ex.Message}", true); }
+        catch (Exception ex) { _log.Error(ex, "WLED restoration retry failed"); Message($"Restoration still pending: {ex.Message}", true); }
         RefreshControls();
     }
 
     private void Report(SessionStats stats)
     {
+        if (_log.IsEnabled(Serilog.Events.LogEventLevel.Debug) && Environment.TickCount64 >= _nextDebugAt)
+        {
+            _nextDebugAt = Environment.TickCount64 + 1000;
+            _log.Debug("Capture performance: {FramesPerSecond} Hz; processing {ProcessingMs} ms; CPU {CpuPercent}%", stats.FramesPerSecond, stats.ProcessingMs, stats.CpuPercent);
+        }
         // At most one pending dispatcher update; capture must never wait for the GUI.
         if (Interlocked.Exchange(ref _pendingReport, 1) != 0) return;
         Dispatcher.BeginInvoke(() =>
@@ -235,7 +247,7 @@ public partial class MainWindow : Window
     private void SaveSettings()
     {
         try { SettingsStore.Save(_settings); }
-        catch (Exception ex) { Message($"Could not save settings: {ex.Message}", true); }
+        catch (Exception ex) { _log.Error(ex, "Could not save settings"); Message($"Could not save settings: {ex.Message}", true); }
     }
     private void Message(string text, bool error = false)
     {

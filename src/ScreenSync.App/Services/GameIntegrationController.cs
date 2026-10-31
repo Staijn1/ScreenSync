@@ -1,4 +1,5 @@
 using ScreenSync.Core;
+using Serilog;
 
 namespace ScreenSync.App.Services;
 
@@ -20,8 +21,11 @@ public sealed class GameIntegrationController : IDisposable
     private Rgb[] _leds = new Rgb[120];
     private long _testAt, _healthAt, _reportAt;
     private Task? _loop;
+    private readonly ILogger _log = Log.ForContext<GameIntegrationController>().ForContext("Output", "GameIntegration");
+    private string? _loggedState;
+    private string CurrentState => _error.Length > 0 ? "ERROR" : _sending && _device?.HasSavedState == true ? "LIVE" : Wanted || _testing ? "WAITING" : "OFF";
     public GameIntegrationController(GameIntegrationSettings settings, Action<GameIntegrationReport> report)
-        : this(settings, report, new GameTelemetry(), async (host, token) => await WledDevice.ConnectAsync(host, token)) { }
+        : this(settings, report, new GameTelemetry(), async (host, token) => await WledDevice.ConnectAsync(host, token, "GameIntegration")) { }
     internal GameIntegrationController(GameIntegrationSettings settings, Action<GameIntegrationReport> report, ITelemetrySource source, Func<string, CancellationToken, Task<IWledOutput>> connect)
     { _settings = settings; _report = report; _source = source; _connect = connect; }
     public void Update(GameIntegrationSettings settings) => _settings = settings;
@@ -35,16 +39,16 @@ public sealed class GameIntegrationController : IDisposable
     public bool RestorePending => _device?.HasSavedState == true && _error.Length > 0;
     public bool Busy => _busy;
 
-    public void Start() { if (_disposed || _stopping || RestorePending || _testing) return; _manual = true; _suppressed = false; _error = ""; Publish(); }
-    public void Stop() { _manual = false; _suppressed = true; _testing = false; Publish(); }
-    public void Test() { if (_disposed || _stopping || RestorePending || _busy || Wanted) return; _error = ""; _testing = true; _testAt = Environment.TickCount64; Publish(); }
+    public void Start() { if (_disposed || _stopping || RestorePending || _testing) return; _log.Information("Output start requested"); _manual = true; _suppressed = false; _error = ""; Publish(); }
+    public void Stop() { _log.Information("Output stop requested; LED test active {Testing}", _testing); _manual = false; _suppressed = true; _testing = false; Publish(); }
+    public void Test() { if (_disposed || _stopping || RestorePending || _busy || Wanted) return; _log.Information("LED test requested"); _error = ""; _testing = true; _testAt = Environment.TickCount64; Publish(); }
 
     public async Task ConnectAsync()
     {
         if (_busy || _stopping || _testing || Wanted || _device?.HasSavedState == true) return;
         _busy = true; _error = ""; Publish();
         try { await ConnectDeviceAsync(); _message = "Connected. Previous WLED state is unchanged."; }
-        catch (Exception ex) { _error = ex.Message; }
+        catch (Exception ex) { _log.Error(ex, "WLED connection failed"); _error = ex.Message; }
         finally { _busy = false; Publish(); }
     }
     private async Task ConnectDeviceAsync()
@@ -64,7 +68,7 @@ public sealed class GameIntegrationController : IDisposable
         if (_busy) return;
         _busy = true; Publish();
         try { if (_device is not null) await _device.RestoreAsync(); _error = ""; _message = "Previous integration WLED state restored."; }
-        catch (Exception ex) { _error = $"Restoration pending: {ex.Message}"; }
+        catch (Exception ex) { _log.Error(ex, "WLED restoration retry failed"); _error = $"Restoration pending: {ex.Message}"; }
         finally { _busy = false; Publish(); }
     }
 
@@ -88,7 +92,7 @@ public sealed class GameIntegrationController : IDisposable
             _sending = false;
             _busy = true;
             try { if (_device is not null) await _device.RestoreAsync(); }
-            catch (Exception ex) { _error = $"Restoration pending: {ex.Message}"; }
+            catch (Exception ex) { _log.Error(ex, "WLED shutdown restoration failed"); _error = $"Restoration pending: {ex.Message}"; }
             finally { _busy = false; Publish(); }
         }
     }
@@ -99,12 +103,13 @@ public sealed class GameIntegrationController : IDisposable
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception ex)
         {
+            _log.Error(ex, "Game integration stopped after an output failure");
             _sending = false;
             _error = ex.Message; _manual = false; _suppressed = true; _testing = false;
             try { if (_device is not null) await _device.RestoreAsync(); }
-            catch (Exception restore) { _error += $" Restoration pending: {restore.Message}"; }
+            catch (Exception restore) { _log.Error(restore, "WLED restoration failed after output failure"); _error += $" Restoration pending: {restore.Message}"; }
         }
-        finally { _busy = false; }
+        finally { _busy = false; LogState(); }
     }
     private async Task TickAsync()
     {
@@ -113,7 +118,7 @@ public sealed class GameIntegrationController : IDisposable
         if (_error.Length > 0) return;
         var frame = _read.Frame;
         double testSeconds = (Environment.TickCount64 - _testAt) / 1000.0;
-        if (_testing && testSeconds >= 23) _testing = false;
+        if (_testing && testSeconds >= 23) { _testing = false; _log.Information("LED test completed"); }
         if (_testing)
         {
             var flags = Enum.GetValues<RaceFlag>();
@@ -147,11 +152,19 @@ public sealed class GameIntegrationController : IDisposable
     }
     private void Publish()
     {
+        LogState();
         _report(Snapshot());
+    }
+    private void LogState()
+    {
+        string state = CurrentState;
+        if (_loggedState == state) return;
+        _log.Information("Output state changed from {PreviousState} to {State}; testing {Testing}; reason {Reason}", _loggedState, state, _testing, _message);
+        _loggedState = state;
     }
     internal GameIntegrationReport Snapshot()
     {
-        string state = _error.Length > 0 ? "ERROR" : _sending && _device?.HasSavedState == true ? "LIVE" : Wanted || _testing ? "WAITING" : "OFF";
+        string state = CurrentState;
         return new(state, _error.Length > 0 ? _error : _message, _device is null ? "WLED · disconnected" : $"{_device.Name} · {_device.LedCount:N0} LEDs",
             _read.Frame, (Rgb[])_leds.Clone(), Wanted, _busy, RestorePending, _testing);
     }
