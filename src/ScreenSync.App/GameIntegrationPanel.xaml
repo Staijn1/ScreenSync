@@ -15,7 +15,10 @@
      <TextBlock x:Name="PreviewCaption" Text="Visual preview only. Test LEDs takes temporary control of Game Integration." Style="{StaticResource MutedText}" TextWrapping="Wrap" FontSize="11"/>
      <ComboBox x:Name="PreviewFlagBox" Margin="0,16,0,0" SelectionChanged="Preview_Changed" ToolTip="Preview any flag without contacting WLED"/>
      <Slider x:Name="PreviewRpm" Minimum="0" Maximum="100" Value="85" ValueChanged="Preview_Changed" ToolTip="Preview RPM as a percentage of maximum"/>
-     <Button x:Name="TestButton" Content="Test LEDs · 23 seconds" Click="Test_Click" Margin="0,12,0,0"/>
+     <Grid Margin="0,12,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="12"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Button x:Name="TestButton" Content="Test LEDs · 23 seconds" Click="Test_Click"/>
+      <Button x:Name="StopTestButton" Grid.Column="2" Content="Stop test" Click="StopTest_Click" IsEnabled="False" ToolTip="End the LED test and restore the previous WLED state"/>
+     </Grid>
     </StackPanel></Border>
     <Border Style="{StaticResource Card}" Margin="0,18,0,0"><StackPanel>
      <TextBlock Text="CAR PROFILE" Style="{StaticResource Eyebrow}"/>

@@ -70,6 +70,10 @@ public partial class GameIntegrationPanel : UserControl
         else _controller.Start();
     }
     private void Test_Click(object sender, RoutedEventArgs e) => _controller?.Test();
+    private void StopTest_Click(object sender, RoutedEventArgs e)
+    {
+        if (_controller?.Snapshot().Testing == true) _controller.Stop();
+    }
     private void Preview_Changed(object sender, RoutedEventArgs e) { if (_ready) DrawPreview(); }
     private void DrawPreview()
     {
@@ -98,6 +102,7 @@ public partial class GameIntegrationPanel : UserControl
         GameIntegrationHostBox.IsEnabled = GameIntegrationConnectButton.IsEnabled = !locked;
         GameBox.IsEnabled = !report.Testing && !report.RestorePending;
         TestButton.IsEnabled = !locked && !string.IsNullOrWhiteSpace(_settings.Host);
+        StopTestButton.IsEnabled = report.Testing;
         GameIntegrationStartButton.IsEnabled = !report.Busy && !string.IsNullOrWhiteSpace(_settings.Host);
         GameIntegrationStartButton.Content = report.RestorePending ? "Retry restoration" : report.Enabled || report.Testing || report.State == "LIVE" ? "Stop Game Integration" : "Start Game Integration";
         if (report.Frame is { } frame)

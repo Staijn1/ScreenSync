@@ -51,6 +51,36 @@ internal static class Program
             return;
         }
         var window = new MainWindow { Width = 1320, Height = 900 };
+        if (args.Contains("--icon-check"))
+        {
+            if (window.Icon is null) throw new Exception("Main window has no taskbar icon.");
+            using var icon = Application.GetResourceStream(new Uri("/ScreenSync.App;component/Assets/ScreenSync.ico", UriKind.Relative)).Stream;
+            var decoder = new IconBitmapDecoder(icon, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            var expected = new[] { 16, 20, 24, 32, 40, 48, 64, 96, 128, 256 };
+            if (!decoder.Frames.Select(f => f.PixelWidth).Order().SequenceEqual(expected)) throw new Exception("Missing icon resolutions.");
+            var board = new StackPanel { Background = new SolidColorBrush(Color.FromRgb(16, 18, 20)), Width = 560 };
+            board.Children.Add(new TextBlock { Text = "ScreenSync · application icon", Foreground = Brushes.White, FontSize = 22, Margin = new Thickness(20) });
+            var row = new WrapPanel { Margin = new Thickness(12) };
+            foreach (var frame in decoder.Frames)
+            {
+                var rgba = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+                var pixels = new byte[frame.PixelWidth * frame.PixelHeight * 4];
+                rgba.CopyPixels(pixels, frame.PixelWidth * 4, 0);
+                if (pixels[3] != 0) throw new Exception("Icon corner transparency was lost.");
+                var item = new StackPanel { Margin = new Thickness(8) };
+                item.Children.Add(new Image { Source = frame, Width = frame.PixelWidth, Height = frame.PixelHeight, Stretch = Stretch.None });
+                item.Children.Add(new TextBlock { Text = $"{frame.PixelWidth} px", Foreground = Brushes.White, FontSize = 11, Margin = new Thickness(0, 6, 0, 0) });
+                row.Children.Add(item);
+            }
+            board.Children.Add(row);
+            board.Measure(new Size(560, 600)); board.Arrange(new Rect(0, 0, 560, board.DesiredSize.Height)); board.UpdateLayout();
+            var bitmap = new RenderTargetBitmap(560, (int)Math.Ceiling(board.ActualHeight), 96, 96, PixelFormats.Pbgra32); bitmap.Render(board);
+            var png = new PngBitmapEncoder(); png.Frames.Add(BitmapFrame.Create(bitmap));
+            Directory.CreateDirectory("artifacts");
+            using var iconPreviewFile = File.Create("artifacts/app-icon-check.png"); png.Save(iconPreviewFile);
+            Console.WriteLine("Main window icon resource loaded; all ten resolutions retain transparency. Rendered artifacts/app-icon-check.png");
+            return;
+        }
         if (args.Contains("--game-integration") || args.Contains("--game-integration-details"))
         {
             ((Button)window.FindName("GameIntegrationNav")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
