@@ -247,6 +247,43 @@ using (var sv = sm.CreateViewAccessor())
     now = 4200; detected = (RacingGame.Auto, "", false);
     Check(!reader.Read(RacingGame.Auto).GamePresent, "Game exit closes mappings even when an external handle keeps them alive");
 }
+// Exercise the actual named-map reader -> controller -> renderer chain during
+// an engine-stop transition, without sending anything to a physical controller.
+foreach (var game in new[] { RacingGame.AssettoCorsa, RacingGame.Competizione })
+{
+    string enginePrefix = $"Local\\ScreenSync.EngineStop.{Guid.NewGuid():N}_";
+    using var pm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(enginePrefix + "physics", 24);
+    using var gm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(enginePrefix + "graphics", 1532);
+    using var sm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(enginePrefix + "static", 416);
+    using var pv = pm.CreateViewAccessor(); using var gv = gm.CreateViewAccessor(); using var sv = sm.CreateViewAccessor();
+    pv.Write(16, 2); pv.Write(20, 8000); gv.Write(4, 2);
+    gv.Write(game == RacingGame.AssettoCorsa ? 268 : 1224, (int)RaceFlag.Yellow);
+    sv.Write(412, 8750); var carBytes = System.Text.Encoding.Unicode.GetBytes("engine_stop_car\0"); sv.WriteArray(68, carBytes, 0, carBytes.Length);
+    long engineTime = 0; int enginePacket = 0;
+    using var engineSource = new GameTelemetry(() => (game, "engine-run", false), () => engineTime, enginePrefix);
+    var engineOutput = new SimulatedOutput();
+    using var engineIntegration = new GameIntegrationController(new() { Host = "unused.invalid" }, _ => { }, engineSource, (_, _) => Task.FromResult<IWledOutput>(engineOutput));
+    async Task EngineStep(int rpm, int maximum)
+    {
+        pv.Write(20, rpm); sv.Write(412, maximum); enginePacket++; pv.Write(0, enginePacket); gv.Write(0, enginePacket); engineTime += 50;
+        await engineIntegration.StepAsync();
+    }
+    engineIntegration.Start(); await engineIntegration.StepAsync();
+    await EngineStep(8000, 8750);
+    Check(engineIntegration.Snapshot().State == "LIVE", $"{game}: engine-stop regression starts with active integration");
+    await EngineStep(0, 8750);
+    var zero = engineIntegration.Snapshot();
+    Check(zero.State == "LIVE" && zero.Enabled && zero.Preview.Take(60).All(c => c == default) && zero.Preview.Skip(60).Any(c => c.R > 0), $"{game}: zero RPM keeps flags active and integration armed");
+    await EngineStep(0, 0);
+    var transient = engineIntegration.Snapshot();
+    Check(transient.State == "WAITING" && transient.Enabled && !transient.RestorePending && !engineOutput.HasSavedState,
+        $"{game}: temporarily unavailable car data must wait and restore, not enter ERROR and disable integration (actual: {transient.State}, {transient.Message})");
+    await EngineStep(0, 8750); await EngineStep(0, 8750);
+    Check(engineIntegration.Snapshot().State == "LIVE" && engineIntegration.Snapshot().Enabled, $"{game}: valid zero-RPM telemetry resumes without manual Start");
+    await EngineStep(3000, 8750);
+    Check(engineIntegration.Snapshot().State == "LIVE", $"{game}: restarting the engine continues the same enabled integration");
+    engineIntegration.Stop(); await engineIntegration.StepAsync();
+}
 Console.WriteLine($"{count} checks passed.");
 
 sealed class SimulatedTelemetry : ITelemetrySource
