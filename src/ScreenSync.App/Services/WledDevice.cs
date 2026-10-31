@@ -8,8 +8,22 @@ using ScreenSync.Core;
 
 namespace ScreenSync.App.Services;
 
-public sealed class WledDevice : IDisposable
+public interface IWledOutput : IDisposable
 {
+    int LedCount { get; }
+    string Name { get; }
+    bool HasSavedState { get; }
+    Task BeginAsync(CancellationToken token);
+    void Send(ReadOnlySpan<Rgb> leds);
+    Task RestoreAsync();
+    Task CheckConnectionAsync(CancellationToken token);
+}
+
+public sealed class WledDevice : IWledOutput
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, WledDevice> Owners = new();
+    private string DeviceKey => _http.BaseAddress!.Host;
+    public bool HasSavedState => _saved is not null;
     private readonly HttpClient _http;
     private readonly UdpClient _udp;
     private JsonObject? _saved;
@@ -49,6 +63,9 @@ public sealed class WledDevice : IDisposable
 
     public async Task BeginAsync(CancellationToken token)
     {
+        if (!Owners.TryAdd(DeviceKey, this)) throw new InvalidOperationException("This WLED controller is already in use. Ambient Lighting and Game Integration need separate controllers.");
+        try
+        {
         var snapshot = await _http.GetFromJsonAsync<JsonObject>("json/state", token)
             ?? throw new InvalidOperationException("Could not save the current WLED state.");
         // Refuse to displace another realtime sender: its stream cannot be restored from JSON.
@@ -56,6 +73,12 @@ public sealed class WledDevice : IDisposable
         if (info?["live"]?.GetValue<bool>() == true) throw new InvalidOperationException("WLED is already receiving realtime data. Stop the other sender first.");
         _saved = snapshot;
         await PostStateAsync(_http, new { on = true, bri = 255, tt = 0, lor = 0 }, token);
+        }
+        catch
+        {
+            if (_saved is null) Owners.TryRemove(new KeyValuePair<string, WledDevice>(DeviceKey, this));
+            throw;
+        }
     }
 
     public void Send(ReadOnlySpan<Rgb> leds)
@@ -78,6 +101,13 @@ public sealed class WledDevice : IDisposable
         restore["tt"] = 0; // Immediate restore without changing the saved transition setting.
         await PostStateAsync(_http, restore);
         _saved = null;
+        Owners.TryRemove(new KeyValuePair<string, WledDevice>(DeviceKey, this));
+    }
+
+    public async Task CheckConnectionAsync(CancellationToken token)
+    {
+        using var response = await _http.GetAsync("json/info", token);
+        response.EnsureSuccessStatusCode();
     }
 
     private static async Task PostStateAsync(HttpClient http, object state, CancellationToken token = default)

@@ -19,6 +19,7 @@ public partial class MainWindow : Window
     private Task? _runTask;
     private bool _initialized, _connecting, _running, _allowClose, _closing, _restoreFailed;
     private int _pendingReport;
+    private bool _ambientLive, _ambientError;
 
     public MainWindow()
     {
@@ -28,26 +29,32 @@ public partial class MainWindow : Window
         SmoothingSlider.Value = _settings.SmoothingMs;
         RateSlider.Value = _settings.UpdateHz;
         DisplayText.Text = GetDisplaySummary();
+        GameIntegrationPage.Configure(_settings.GameIntegration, integration => { _settings = _settings with { GameIntegration = integration }; if (_initialized) SaveSettings(); });
+        GameIntegrationPage.StateChanged += state => { SetIndicator(GameIntegrationLive, state); RefreshSidebar(); };
+        Loaded += (_, _) => GameIntegrationPage.StartMonitoring();
         _initialized = true;
         Settings_Changed(this, new RoutedEventArgs());
-        RefreshRegion(); RefreshControls();
+        RefreshRegion(); RefreshControls(); SetPage(false);
         Closing += Window_Closing;
         SourceInitialized += (_, _) =>
         {
             int dark = 1;
             DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(this).Handle, 20, ref dark, sizeof(int));
         };
-        Closed += (_, _) => { _lifetime.Cancel(); _lifetime.Dispose(); _device?.Dispose(); };
+        Closed += (_, _) => { GameIntegrationPage.Dispose(); _lifetime.Cancel(); _lifetime.Dispose(); _device?.Dispose(); };
     }
 
     private void RefreshControls()
     {
-        HostBox.IsEnabled = !_running && !_connecting && !_restoreFailed;
+        HostBox.IsEnabled = !_closing && !_running && !_connecting && !_restoreFailed;
         ConnectButton.IsEnabled = !_running && !_connecting && !_restoreFailed;
         SelectButton.IsEnabled = !_running && !_connecting && !_restoreFailed;
         StartButton.IsEnabled = !_connecting && (_restoreFailed || _running || (_device is not null && _settings.Region.IsValid));
         StartButton.Content = _restoreFailed ? "Retry restoration" : _running ? "■  Stop lighting" : "▶  Start lighting";
         StatusText.Text = _restoreFailed ? "● Restoration pending" : _running ? "● Lighting active" : _device is not null ? "● Ready to drive" : "● Ready to configure";
+        SetIndicator(AmbientLive, _restoreFailed || _ambientError ? "ERROR" : _ambientLive ? "LIVE" : _running ? "WAITING" : "OFF");
+        if (_closing) ConnectButton.IsEnabled = SelectButton.IsEnabled = StartButton.IsEnabled = false;
+        RefreshSidebar();
     }
 
     private async void Connect_Click(object sender, RoutedEventArgs e)
@@ -58,12 +65,13 @@ public partial class MainWindow : Window
         try
         {
             _device = await WledDevice.ConnectAsync(HostBox.Text, _lifetime.Token);
+            _ambientError = false;
             DeviceText.Text = $"{_device.Name} · {_device.LedCount:N0} LEDs";
             SidebarDevice.Text = DeviceText.Text;
             Message("Connected. WLED is unchanged until you start lighting.");
             SaveSettings();
         }
-        catch (Exception ex) { DeviceText.Text = "Not connected"; SidebarDevice.Text = "WLED · disconnected"; Message($"Connection failed: {ex.Message}", true); }
+        catch (Exception ex) { _ambientError = true; DeviceText.Text = "Not connected"; SidebarDevice.Text = "WLED · disconnected"; Message($"Connection failed: {ex.Message}", true); }
         finally { _connecting = false; RefreshControls(); }
     }
 
@@ -112,11 +120,12 @@ public partial class MainWindow : Window
 
     private async void Start_Click(object sender, RoutedEventArgs e)
     {
+        if (_closing) return;
         if (_restoreFailed) { await RetryRestoreAsync(); return; }
         if (_running) { _sessionCancellation?.Cancel(); StartButton.IsEnabled = false; return; }
         if (_device is null || !_settings.Region.IsValid) return;
         SaveSettings();
-        _running = true; RefreshControls();
+        _running = true; _ambientError = false; RefreshControls();
         _sessionCancellation = new();
         _runTask = RunSessionAsync(_device, _sessionCancellation.Token);
         await _runTask;
@@ -133,7 +142,7 @@ public partial class MainWindow : Window
             Message("Starting desktop capture and saving WLED state…");
             await device.BeginAsync(token);
             _session = new(_settings);
-            Message("Lighting active. Your selected screen region controls the ceiling strip.");
+            Message("Lighting active. Your selected screen region controls the ambient strip.");
             await _session.RunAsync(device, new LinearAverageStrategy(), new UniformMapping(), Report, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -144,6 +153,7 @@ public partial class MainWindow : Window
             try { await device.RestoreAsync(); }
             catch (Exception ex) { _restoreFailed = true; failure = $"WLED restoration failed: {ex.Message}. Restore the connection and click Retry restoration."; }
             _running = false;
+            _ambientLive = false; _ambientError = failure is not null;
             Message(failure ?? "Lighting stopped. The previous WLED state has been restored.", failure is not null);
         }
     }
@@ -152,7 +162,7 @@ public partial class MainWindow : Window
     {
         if (_device is null) return;
         StartButton.IsEnabled = false;
-        try { await _device.RestoreAsync(); _restoreFailed = false; Message("Previous WLED state restored."); }
+        try { await _device.RestoreAsync(); _restoreFailed = false; _ambientError = false; Message("Previous WLED state restored."); }
         catch (Exception ex) { Message($"Restoration still pending: {ex.Message}", true); }
         RefreshControls();
     }
@@ -166,6 +176,7 @@ public partial class MainWindow : Window
             try
             {
                 var c = stats.Color;
+                if (_running) { _ambientLive = true; RefreshControls(); }
                 ColorSwatch.Background = new SolidColorBrush(Color.FromRgb(c.R, c.G, c.B));
                 ColorText.Text = $"RGB {c.R} / {c.G} / {c.B}";
                 FpsText.Text = $"{stats.FramesPerSecond:F0} Hz";
@@ -184,15 +195,41 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return;
         SaveSettings();
-        if (_runTask is null && !_restoreFailed) return;
         e.Cancel = true;
         if (_closing) return;
         _closing = true;
+        RefreshControls();
         _sessionCancellation?.Cancel();
+        var gameIntegrationShutdown = GameIntegrationPage.ShutdownAsync();
+        while (_connecting) await Task.Delay(25);
         if (_runTask is { } task) await task;
         if (_restoreFailed) { await RetryRestoreAsync(); }
-        if (!_restoreFailed) { _allowClose = true; Close(); }
-        else { _closing = false; Message("The app remains open so you can retry restoring WLED after reconnecting the device.", true); }
+        bool gameIntegrationRestored = await gameIntegrationShutdown;
+        if (!_restoreFailed && gameIntegrationRestored) { _allowClose = true; Close(); }
+        else { _closing = false; GameIntegrationPage.StartMonitoring(); RefreshControls(); Message("The app remains open so you can retry restoring WLED after reconnecting the device.", true); }
+    }
+
+    private void AmbientNav_Click(object sender, RoutedEventArgs e) => SetPage(false);
+    private void GameIntegrationNav_Click(object sender, RoutedEventArgs e) => SetPage(true);
+    private void SetPage(bool integration)
+    {
+        AmbientPage.Visibility = integration ? Visibility.Collapsed : Visibility.Visible;
+        GameIntegrationPage.Visibility = integration ? Visibility.Visible : Visibility.Collapsed;
+        AmbientNav.BorderBrush = integration ? (Brush)FindResource("Line") : (Brush)FindResource("Accent");
+        GameIntegrationNav.BorderBrush = integration ? (Brush)FindResource("Accent") : (Brush)FindResource("Line");
+        RefreshSidebar();
+    }
+    private void RefreshSidebar()
+    {
+        bool integration = GameIntegrationPage.Visibility == Visibility.Visible;
+        SidebarTitle.Text = integration ? "Game Integration" : "Ambient Lighting";
+        SidebarDevice.Text = integration ? GameIntegrationPage.DeviceSummary : _device is null ? "WLED · disconnected" : DeviceText.Text;
+        SidebarDescription.Text = integration ? "RPM + race flags" : "Uniform color output";
+    }
+    private static void SetIndicator(System.Windows.Controls.TextBlock indicator, string state)
+    {
+        indicator.Text = state;
+        indicator.Foreground = new SolidColorBrush(state == "LIVE" ? Color.FromRgb(199, 246, 123) : state == "ERROR" ? Color.FromRgb(255, 185, 150) : Color.FromRgb(146, 156, 167));
     }
 
     private void SaveSettings()

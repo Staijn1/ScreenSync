@@ -70,7 +70,204 @@ using (var device = new WledDevice(new HttpClient(handler) { BaseAddress = new U
     catch (InvalidOperationException) { }
     Check(handler.Posts.Count == before, "Existing realtime sender is not displaced");
 }
+// Literal fixture positions come from the Kunos pack4/wchar16 SDK layouts,
+// independent of the parser's implementation. No game or WLED is contacted.
+var physics = new byte[24]; var graphics = new byte[1532]; var info = new byte[416];
+void Put(byte[] target, int offset, int value) => BinaryPrimitives.WriteInt32LittleEndian(target.AsSpan(offset, 4), value);
+Put(physics, 16, 4); Put(physics, 20, 8000); Put(graphics, 4, 2); Put(info, 412, 10000);
+System.Text.Encoding.Unicode.GetBytes("test_car\0").CopyTo(info, 68);
+for (int i = 0; i <= 6; i++)
+{
+    Put(graphics, 268, i);
+    var acFrame = KunosTelemetryParser.Parse(RacingGame.AssettoCorsa, physics, graphics, info);
+    Check(acFrame.DriverFlag == (RaceFlag)i && acFrame.Gear == 3 && acFrame.Rpm == 8000 && acFrame.MaxRpm == 10000 && acFrame.Car == "test_car" && acFrame.Live, $"AC fixture reads flag {i}, gear and static car identity at documented offsets");
+}
+for (int i = 0; i <= 8; i++)
+{
+    Put(graphics, 1224, i);
+    Check(KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics, info).DriverFlag == (RaceFlag)i, $"ACC fixture reads flag {i} at its distinct graphics offset");
+}
+Put(graphics, 1224, 1); Put(graphics, 1504, 1); Put(graphics, 1512, 1); Put(graphics, 1528, 1);
+var raceFrame = KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics, info);
+Check(raceFrame.YellowSectors == 5 && TelemetryRenderer.Flag(raceFrame) == RaceFlag.Red, "ACC sector flags and global red are independent of the driver flag");
+Put(graphics, 1528, 0); Put(graphics, 1500, 1); Put(graphics, 1524, 1);
+raceFrame = KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics, info);
+Check(raceFrame.GlobalFlag == RaceFlag.Yellow && TelemetryRenderer.Flag(raceFrame) == RaceFlag.Blue, "Driver flag overrides global yellow; yellow precedes global chequered");
+Put(graphics, 4, 1);
+Check(!KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics, info).Live, "Replay is not live driving");
+Put(graphics, 4, 3);
+Check(!KunosTelemetryParser.Parse(RacingGame.AssettoCorsa, physics, graphics, info).Live, "Paused AC is not live driving");
+Put(graphics, 4, 2); Put(graphics, 1256, 1);
+Check(!KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics, info).Live, "ACC setup menu is not live driving");
+try { KunosTelemetryParser.Parse(RacingGame.Competizione, physics, graphics.AsSpan(0, 272), info); throw new Exception("Expected layout refusal"); }
+catch (System.IO.InvalidDataException) { Check(true, "ACC refuses truncated/AC-sized graphics data"); }
+Put(info, 412, 0);
+try { KunosTelemetryParser.Parse(RacingGame.AssettoCorsa, physics, graphics, info); throw new Exception("Expected invalid RPM refusal"); }
+catch (System.IO.InvalidDataException) { Check(true, "Invalid maximum RPM cannot drive lighting"); }
+
+raceFrame = new(RacingGame.Competizione, "test_car", 9000, 10000, 3, true);
+var gameIntegrationSettings = new GameIntegrationSettings();
+var rendered = new Rgb[120];
+foreach (var flag in Enum.GetValues<RaceFlag>())
+{
+    TelemetryRenderer.Render(raceFrame with { DriverFlag = flag }, gameIntegrationSettings, rendered, 0);
+    Check(rendered.All(c => c.R <= 51 && c.G <= 51 && c.B <= 51) && (flag == RaceFlag.None ? rendered.Skip(60).All(c => c == default) : rendered.Skip(60).Any(c => c != default)), $"Flag {flag} respects its zone and 20% brightness cap");
+}
+TelemetryRenderer.Render(raceFrame, gameIntegrationSettings, rendered, 0);
+var rpmOnly = rendered.ToArray();
+TelemetryRenderer.Render(raceFrame with { DriverFlag = RaceFlag.Yellow }, gameIntegrationSettings, rendered, 0);
+Check(rendered.Take(60).SequenceEqual(rpmOnly.Take(60)), "Flags never alter the simultaneous RPM zone");
+var forward = rendered.ToArray();
+TelemetryRenderer.Render(raceFrame with { DriverFlag = RaceFlag.Yellow }, gameIntegrationSettings with { Reverse = true }, rendered, 0);
+Check(rendered.SequenceEqual(forward.Reverse()), "Reversing maps the entire strip including both zones");
+TelemetryRenderer.Render(raceFrame with { DriverFlag = RaceFlag.Blue }, gameIntegrationSettings with { SwapSides = true, RpmPercent = 30 }, rendered, 0);
+Check(rendered.Take(84).All(c => c.B == 51) && rendered.Skip(84).Any(c => c.R > 0), "Swapped 30/70 layout uses the correct nonoverlapping ranges");
+TelemetryRenderer.Render(raceFrame with { YellowSectors = 2 }, gameIntegrationSettings, rendered, 0);
+Check(rendered.Skip(60).Take(20).All(c => c == default) && rendered.Skip(80).Take(20).All(c => c.R == 18) && rendered.Skip(100).All(c => c == default), "Sector-only yellow lights only the corresponding dim third");
+TelemetryRenderer.Render(raceFrame with { Live = false }, gameIntegrationSettings, rendered, 0);
+Check(rendered.All(c => c == default), "Inactive telemetry clears the complete frame");
+foreach (int n in new[] { 1, 2, 3, 7, 121 })
+{
+    var odd = new Rgb[n];
+    TelemetryRenderer.Render(raceFrame with { DriverFlag = RaceFlag.Yellow }, gameIntegrationSettings, odd, 0);
+    Check(n == 1 ? odd[0] == default : odd.Any(c => c.R > 0), $"Renderer safely handles {n} LEDs");
+}
+foreach (int gear in new[] { -1, 0, 3, 6 })
+{
+    var f = raceFrame with { Gear = gear, Rpm = 9800 };
+    TelemetryRenderer.Render(f, gameIntegrationSettings, rendered, 0); var high = rendered.ToArray();
+    TelemetryRenderer.Render(f, gameIntegrationSettings, rendered, .25);
+    Check(gear == 3 ? !rendered.SequenceEqual(high) : rendered.SequenceEqual(high), $"Shift pulse is correctly gated in gear {gear}");
+}
+var profiles = new Dictionary<string, RpmProfile> { [GameIntegrationSettings.ProfileKey(raceFrame.Game, raceFrame.Car)] = new() { ShiftRpm = 8500, GearShiftRpm = new() { [3] = 8200 } } };
+var configured = gameIntegrationSettings with { Profiles = profiles };
+Check(TelemetryRenderer.ShiftRpm(raceFrame, configured.Profile(raceFrame)) == 8200 && TelemetryRenderer.ShiftRpm(raceFrame with { Gear = 4 }, configured.Profile(raceFrame)) == 8500, "Gear override precedes car override and estimated RPM");
+Check(configured.Profile(raceFrame with { Game = RacingGame.AssettoCorsa }).ShiftRpm == 0, "Same car name in another game keeps an independent profile");
+var oldSettings = System.Text.Json.JsonSerializer.Deserialize<Settings>("{\"Host\":\"ambient.local\",\"Brightness\":45}")!;
+Check(oldSettings.Host == "ambient.local" && oldSettings.Brightness == 45 && !oldSettings.GameIntegration.AutoStart && oldSettings.GameIntegration.RpmBrightness == 20, "Legacy settings preserve Ambient Lighting and add safe Game Integration defaults");
+var roundTrip = System.Text.Json.JsonSerializer.Deserialize<Settings>(System.Text.Json.JsonSerializer.Serialize(oldSettings with { GameIntegration = configured }))!;
+Check(roundTrip.GameIntegration.Profile(raceFrame).GearShiftRpm[3] == 8200, "Per-game/car/gear settings survive JSON round-trip");
+var previousJson = new JsonObject
+{
+    ["Host"] = "ambient.local",
+    ["Brightness"] = 45,
+    ["Desk"] = System.Text.Json.JsonSerializer.SerializeToNode(configured with { Host = "telemetry.local", AutoStart = true })
+};
+var migrated = SettingsStore.Parse(previousJson.ToJsonString());
+Check(migrated.Host == "ambient.local" && migrated.Brightness == 45 && migrated.GameIntegration.Host == "telemetry.local" && migrated.GameIntegration.AutoStart && migrated.GameIntegration.Profile(raceFrame).GearShiftRpm[3] == 8200,
+    "Migrating the previous settings key preserves both output addresses, auto-start and car profiles");
+var migratedJson = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(migrated))!.AsObject();
+Check(migratedJson.ContainsKey(nameof(Settings.GameIntegration)) && !migratedJson.ContainsKey("Desk"), "Saved settings emit only the functional GameIntegration key");
+previousJson[nameof(Settings.GameIntegration)] = System.Text.Json.JsonSerializer.SerializeToNode(new GameIntegrationSettings { Host = "current.local" });
+Check(SettingsStore.Parse(previousJson.ToJsonString()).GameIntegration.Host == "current.local", "The current settings key takes priority when both schema versions are present");
+
+var source = new SimulatedTelemetry { Value = new("run1", true, raceFrame, "Live driving") };
+var output = new SimulatedOutput();
+int connects = 0;
+using (var integration = new GameIntegrationController(gameIntegrationSettings, _ => { }, source, (_, _) => { connects++; return Task.FromResult<IWledOutput>(output); }))
+{
+    await integration.StepAsync();
+    Check(connects == 0 && integration.Snapshot().State == "OFF", "Manual Game Integration does not connect or start merely because a game is live");
+    source.Value = source.Value with { Frame = raceFrame with { Live = false } };
+    integration.Start(); await integration.StepAsync();
+    Check(connects == 0 && integration.Snapshot().State == "WAITING", "Armed Game Integration waits without taking WLED ownership outside live driving");
+    source.Value = source.Value with { Frame = raceFrame };
+    await integration.StepAsync(); await integration.StepAsync();
+    Check(output.Begins == 1 && output.Sends == 2 && integration.Snapshot().State == "LIVE", "Live frames acquire WLED once and send independently of screen capture");
+    source.Value = source.Value with { Frame = raceFrame with { Live = false } };
+    await integration.StepAsync();
+    Check(output.Restores == 1 && !output.HasSavedState && integration.Snapshot().State == "WAITING", "Pause/stale telemetry restores WLED while Game Integration stays armed");
+    source.Value = source.Value with { Frame = raceFrame };
+    await integration.StepAsync();
+    Check(output.Begins == 2, "Returning to live driving acquires a fresh WLED snapshot");
+    integration.Stop(); await integration.StepAsync();
+    Check(!output.HasSavedState && integration.Snapshot().State == "OFF", "Manual Stop restores Game Integration without stopping another output");
+    integration.Update(gameIntegrationSettings with { AutoStart = true }); await integration.StepAsync();
+    Check(!output.HasSavedState, "Stop suppresses automatic restart during the same game launch");
+    source.Value = source.Value with { RunKey = "run2" }; await integration.StepAsync();
+    Check(output.HasSavedState && integration.Snapshot().State == "LIVE", "A new game launch re-enables opt-in Game Integration auto-start");
+    source.Value = new("", false, null, "Waiting for game"); await integration.StepAsync();
+    Check(!output.HasSavedState, "Game exit restores the previous WLED state");
+    source.Value = new("run3", true, raceFrame, "Live driving"); await integration.StepAsync();
+    output.FailSend = true; output.FailRestore = true; await integration.StepAsync();
+    Check(integration.Snapshot().RestorePending && integration.Snapshot().State == "ERROR", "Send/restore failure retains ownership and reports a retryable error");
+    int before = output.Begins; integration.Start(); await integration.StepAsync();
+    Check(output.Begins == before, "Unrestored state blocks a new session and snapshot overwrite");
+    output.FailRestore = false; output.FailSend = false; await integration.RetryRestoreAsync();
+    Check(!integration.Snapshot().RestorePending && !output.HasSavedState, "Explicit retry restores the retained Game Integration snapshot");
+    integration.Test(); await integration.StepAsync();
+    Check(output.HasSavedState && integration.Snapshot().Testing, "Explicit LED test takes temporary Game Integration ownership");
+    integration.Stop(); await integration.StepAsync();
+    Check(!output.HasSavedState && !integration.Snapshot().Testing, "Stopping an LED test restores Game Integration");
+}
+using (var firstHandler = new FakeWled())
+using (var secondHandler = new FakeWled())
+using (var first = new WledDevice(new HttpClient(firstHandler) { BaseAddress = new Uri("http://same-controller.invalid/") }, new UdpClient()))
+using (var second = new WledDevice(new HttpClient(secondHandler) { BaseAddress = new Uri("http://same-controller.invalid/") }, new UdpClient()))
+{
+    await first.BeginAsync(CancellationToken.None);
+    try { await second.BeginAsync(CancellationToken.None); throw new Exception("Expected duplicate controller refusal"); }
+    catch (InvalidOperationException) { Check(secondHandler.Posts.Count == 0, "Two outputs cannot acquire the same physical WLED controller"); }
+    await first.RestoreAsync();
+    await second.BeginAsync(CancellationToken.None); await second.RestoreAsync();
+    Check(secondHandler.Posts.Count == 2, "Restoration releases controller ownership for another output");
+}
+// Exercise real Windows named mappings under isolated test names, never the
+// game's maps, with a deterministic process probe and clock.
+string mapPrefix = $"Local\\ScreenSync.Tests.{Guid.NewGuid():N}_";
+using (var pm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(mapPrefix + "physics", 24))
+using (var gm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(mapPrefix + "graphics", 1532))
+using (var sm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(mapPrefix + "static", 416))
+using (var pv = pm.CreateViewAccessor())
+using (var gv = gm.CreateViewAccessor())
+using (var sv = sm.CreateViewAccessor())
+{
+    long now = 0;
+    (RacingGame Game, string Key, bool Ambiguous) detected = (RacingGame.Competizione, "acc1", false);
+    Put(info, 412, 10000); Put(graphics, 1256, 0); Put(graphics, 4, 2);
+    pv.WriteArray(0, physics, 0, physics.Length); gv.WriteArray(0, graphics, 0, graphics.Length); sv.WriteArray(0, info, 0, info.Length);
+    using var reader = new GameTelemetry(() => detected, () => now, mapPrefix);
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "New mappings wait for advancing packets before claiming live data");
+    pv.Write(0, 1); gv.Write(0, 1); now = 50;
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == true, "Advancing physics and graphics packets activate real mapping reads");
+    now = 1100; pv.Write(0, 2);
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "Stale graphics invalidates live physics within one second");
+    gv.Write(0, 2); now = 1150;
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == true, "Fresh packets resume after a telemetry stall");
+    now = 2200; gv.Write(0, 3);
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "Stale physics invalidates live graphics within one second");
+    pv.Write(0, 3); gv.Write(4, 1); now = 2250;
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "Fresh replay packets never count as live driving");
+    now = 3000; detected = (RacingGame.Auto, "", true);
+    var ambiguous = reader.Read(RacingGame.Auto);
+    Check(!ambiguous.GamePresent && ambiguous.Frame is null && ambiguous.Message.Contains("Both games"), "Simultaneous AC and ACC are refused instead of guessing shared-map ownership");
+    now = 3600; detected = (RacingGame.Competizione, "acc2", false);
+    var filtered = reader.Read(RacingGame.AssettoCorsa);
+    Check(filtered.Frame is null && !filtered.GamePresent && filtered.RunKey == "acc2", "Manual selection ignores other games without treating a filter change as a new launch");
+    now = 4200; detected = (RacingGame.Auto, "", false);
+    Check(!reader.Read(RacingGame.Auto).GamePresent, "Game exit closes mappings even when an external handle keeps them alive");
+}
 Console.WriteLine($"{count} checks passed.");
+
+sealed class SimulatedTelemetry : ITelemetrySource
+{
+    public TelemetryRead Value { get; set; } = new("", false, null, "Waiting");
+    public TelemetryRead Read(RacingGame game) => Value;
+    public void Dispose() { }
+}
+sealed class SimulatedOutput : IWledOutput
+{
+    public int LedCount => 120;
+    public string Name => "Test WLED";
+    public bool HasSavedState { get; private set; }
+    public int Begins, Sends, Restores;
+    public bool FailSend, FailRestore;
+    public Task BeginAsync(CancellationToken token) { Begins++; HasSavedState = true; return Task.CompletedTask; }
+    public void Send(ReadOnlySpan<Rgb> leds) { if (FailSend) throw new System.IO.IOException("Disconnected"); Sends++; }
+    public Task RestoreAsync() { if (FailRestore) throw new HttpRequestException("Unreachable"); if (HasSavedState) Restores++; HasSavedState = false; return Task.CompletedTask; }
+    public Task CheckConnectionAsync(CancellationToken token) => Task.CompletedTask;
+    public void Dispose() { }
+}
 
 sealed class FakeWled : HttpMessageHandler
 {
