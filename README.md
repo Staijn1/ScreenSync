@@ -34,6 +34,36 @@ Saved settings live in `%LOCALAPPDATA%\ScreenSync\settings.json`; existing Ambie
 
 AC exposes blue, yellow, black, white, chequered and penalty flags. ACC additionally exposes green, orange, global red and separate global/sector flags. Solid colours identify coloured flags; chequered alternates white/dark LEDs, black uses a small white marker, orange has a dark centre, and penalty uses purple as an app convention. Priority is global red → driver flag → other globals (yellow, chequered, white, green). Sector-only yellow lights the corresponding dim third when no higher-priority flag is present. Sector flags do not imply an incident near the player. Flags are only shown when the game reports them; not every type is produced in every session mode.
 
+## Logging
+
+Serilog sends structured logs to **https://logging.steinjonker.nl** when an ingestion API key is configured. Application/session identifiers, output state transitions, game/car selection, WLED connection/acquisition/restoration and exceptions are included. Repeated telemetry anomalies are aggregated: warnings are limited to one per ten seconds with counts/raw RPM ranges, followed by a recovery summary. Routine frames, screen pixels and LED arrays are not logged.
+
+Configure the ingestion key once using a hidden prompt:
+
+```powershell
+./tools/Set-SeqApiKey.ps1
+```
+
+The key is encrypted for your Windows account using DPAPI and saved outside the repository at `%LOCALAPPDATA%\ScreenSync\seq-api-key.bin`. It is never stored in `settings.json` or written into log events. Alternatively, set `SCREENSYNC_SEQ_API_KEY` in the process or user environment; the environment value takes precedence over the protected file. Restart ScreenSync after changing it.
+
+Verify the key and HTTPS ingestion endpoint without starting lighting:
+
+```powershell
+./tools/Test-SeqConnection.ps1
+```
+
+To also exercise the application's protected-key loading, Serilog configuration and shutdown flush without opening the UI or starting lighting:
+
+```powershell
+dotnet run --project tools/ScreenSync.VisualCheck -c Release -- --logging-check
+```
+
+This sends one benign configuration-check event and prints its `ProbeId`. In Seq, filter with `Application = 'ScreenSync'`; use `Output = 'AmbientLighting'` or `Output = 'GameIntegration'` to select an output. `SessionId` groups events from one run.
+
+Local JSON logs are also written asynchronously to `%LOCALAPPDATA%\ScreenSync\logs\screensync-*.jsonl`, rolling daily or at 10 MiB with seven files retained. Local logs are independent of Seq and remain available when the key is missing or Seq is unreachable. They are not automatically replayed to Seq after an outage.
+
+Both sink queues are bounded to 1,024 events and drop excess events rather than blocking lighting. Seq uses its native asynchronous batching; only the file sink uses the Async wrapper. Normal logging defaults to Information. Set `SCREENSYNC_LOG_LEVEL=Debug` before starting the app to include telemetry/capture performance samples at most once per second. A slow log server gets at most three seconds to flush during application exit; unflushed events can be lost. Logging initialization failures do not stop lighting.
+
 ## Verify
 
 ```powershell

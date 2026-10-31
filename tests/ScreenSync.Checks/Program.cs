@@ -365,7 +365,7 @@ try
         seqHandler.Release.TrySetResult();
         await seqLogger.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
-    Check(seqHandler.CorrectAuthentication && seqHandler.CorrectEndpoint, $"Seq sink uses the configured HTTPS ingestion endpoint and API-key header (auth: {seqHandler.CorrectAuthentication}; endpoint: {seqHandler.LastEndpoint}; headers: {seqHandler.HeaderNames}; key in query: {seqHandler.KeyInQuery})");
+    Check(seqHandler.CorrectAuthentication && seqHandler.CorrectEndpoint && !seqHandler.KeyInQuery, "Seq sink authenticates to the configured HTTPS endpoint with a header, never the URL");
     Check(seqHandler.Payload.Contains("logging-check") && seqHandler.Payload.Contains("ScreenSync") && !seqHandler.Payload.Contains(fakeIngestionKey), "Seq events carry application context without including the ingestion key in the payload");
     string localLogs = string.Join("\n", Directory.GetFiles(loggingFolder, "*.jsonl").Select(File.ReadAllText));
     Check(localLogs.Contains("logging-check") && !localLogs.Contains(fakeIngestionKey), "The asynchronous local fallback receives events without writing the ingestion key");
@@ -390,15 +390,14 @@ sealed class FakeSeqHandler(string expectedKey) : HttpMessageHandler
     public bool CorrectAuthentication { get; private set; } = true;
     public bool CorrectEndpoint { get; private set; } = true;
     public string Payload { get; private set; } = "";
-    public string LastEndpoint { get; private set; } = "";
-    public string HeaderNames { get; private set; } = "";
     public bool KeyInQuery { get; private set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
-        CorrectAuthentication &= request.Headers.TryGetValues("X-Seq-ApiKey", out var values) && values.Single() == expectedKey;
-        LastEndpoint = request.RequestUri!.GetLeftPart(UriPartial.Path);
-        HeaderNames = string.Join(",", request.Headers.Select(h => h.Key));
-        KeyInQuery = request.RequestUri.Query.Contains(expectedKey);
+        // Seq attaches this HTTP header to StringContent.Headers internally;
+        // it is still transmitted as a header on the resulting HTTP request.
+        bool hasKey = request.Headers.TryGetValues("X-Seq-ApiKey", out var values) || request.Content!.Headers.TryGetValues("X-Seq-ApiKey", out values);
+        CorrectAuthentication &= hasKey && values!.Single() == expectedKey;
+        KeyInQuery |= request.RequestUri!.Query.Contains(expectedKey);
         CorrectEndpoint &= request.RequestUri!.Scheme == "https" && request.RequestUri.Host == "logging.steinjonker.nl" && request.RequestUri.AbsolutePath == "/api/events/raw";
         var data = await request.Content!.ReadAsByteArrayAsync(token);
         if (request.Content.Headers.ContentEncoding.Contains("gzip"))

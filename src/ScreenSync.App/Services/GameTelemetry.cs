@@ -88,6 +88,7 @@ public sealed class GameTelemetry : ITelemetrySource
             var detected = _detect();
             if (detected.Ambiguous)
             {
+                _diagnostics.Issue("AmbiguousGameProcesses");
                 CloseMaps(); _detectedKey = ""; _detectedGame = RacingGame.Auto;
                 return new("", false, null, "Both games are open and share telemetry map names. Close one game.");
             }
@@ -127,10 +128,11 @@ public sealed class GameTelemetry : ITelemetrySource
             if (p != _lastPhysics) { _lastPhysics = p; _physicsAt = Now; _physicsAdvanced = true; }
             if (g != _lastGraphics) { _lastGraphics = g; _graphicsAt = Now; _graphicsAdvanced = true; }
             int rawRpm = BitConverter.ToInt32(_p, 20);
-            if (rawRpm < 0) _diagnostics.Issue("NegativeEngineRpm", rawRpm, BitConverter.ToInt32(_s, 412), BitConverter.ToInt32(_p, 16), BitConverter.ToInt32(_g, 4));
+            if (rawRpm < 0 && BitConverter.ToInt32(_g, 4) == 2 && (game != RacingGame.Competizione || BitConverter.ToInt32(_g, 1256) == 0))
+                _diagnostics.Issue("NegativeEngineRpm", rawRpm, BitConverter.ToInt32(_s, 412), BitConverter.ToInt32(_p, 16), BitConverter.ToInt32(_g, 4));
             var frame = KunosTelemetryParser.Parse(game, _p, _g, _s);
             bool fresh = _physicsAdvanced && _graphicsAdvanced && Now - _physicsAt < 1000 && Now - _graphicsAt < 1000;
-            if (!fresh && (Now - _physicsAt >= 1000 || Now - _graphicsAt >= 1000)) _diagnostics.Issue("StalePackets", rawRpm);
+            if (frame.Live && !fresh && (Now - _physicsAt >= 1000 || Now - _graphicsAt >= 1000)) _diagnostics.Issue("StalePackets", rawRpm);
             frame = frame with { Live = frame.Live && fresh };
             if (frame.Live) { _lastLiveFrame = frame; _lastLiveAt = Now; }
             else _lastLiveFrame = null;

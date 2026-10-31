@@ -159,7 +159,7 @@ public sealed class GameIntegrationController : IDisposable
     {
         string state = CurrentState;
         if (_loggedState == state) return;
-        _log.Information("Output state changed from {PreviousState} to {State}; testing {Testing}; reason {Reason}", _loggedState, state, _testing, _message);
+        _log.Information("Output state changed from {PreviousState} to {State}; testing {Testing}; reason {Reason}", _loggedState, state, _testing, _error.Length > 0 ? _error : _message);
         _loggedState = state;
     }
     internal GameIntegrationReport Snapshot()

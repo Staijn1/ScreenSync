@@ -19,7 +19,7 @@ public static class AppLogging
     public static string LogFolder => Path.Combine(DataFolder, "logs");
     private static int _stopped;
 
-    public static void Initialize()
+    public static bool Initialize()
     {
         try
         {
@@ -33,12 +33,14 @@ public static class AppLogging
             Log.Information("ScreenSync started; Seq ingestion {SeqEnabled}; minimum level {MinimumLevel}", !string.IsNullOrWhiteSpace(key), level);
             if (keyReadFailed) Log.Warning("Could not read the protected Seq key; run tools/Set-SeqApiKey.ps1 again. Local logging remains enabled");
             else if (string.IsNullOrWhiteSpace(key)) Log.Warning("Seq ingestion is disabled until an API key is configured; run tools/Set-SeqApiKey.ps1. Local logging remains enabled");
+            return !string.IsNullOrWhiteSpace(key);
         }
         catch (Exception ex)
         {
             // Diagnostics must never prevent lighting from starting, even if the
             // log directory is unavailable or logger configuration fails.
             Trace.WriteLine($"ScreenSync logging initialization failed: {ex.GetType().Name}");
+            return false;
         }
     }
 

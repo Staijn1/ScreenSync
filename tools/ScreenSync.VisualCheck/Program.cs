@@ -13,6 +13,23 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Contains("--logging-check"))
+        {
+            int failures = 0;
+            Serilog.Debugging.SelfLog.Enable(_ => Interlocked.Increment(ref failures));
+            try
+            {
+                if (!ScreenSync.App.Services.AppLogging.Initialize()) throw new Exception("Seq logging is not configured. Run tools/Set-SeqApiKey.ps1 first.");
+                string probeId = Guid.NewGuid().ToString("N");
+                Serilog.Log.Information("ScreenSync application logging check {ProbeId}", probeId);
+                var flushTime = System.Diagnostics.Stopwatch.StartNew();
+                ScreenSync.App.Services.AppLogging.ShutdownAsync().GetAwaiter().GetResult();
+                if (failures > 0 || flushTime.Elapsed.TotalSeconds >= 3) throw new Exception("Logging delivery reported an error or timed out. Check the endpoint and ingestion key.");
+                Console.WriteLine($"Serilog pipeline flushed successfully. Search Seq for Application = 'ScreenSync' and ProbeId = '{probeId}'. No lighting was started.");
+            }
+            finally { Serilog.Debugging.SelfLog.Disable(); }
+            return;
+        }
         if (args.Contains("--capture-check"))
         {
             using var capture = new DesktopCapture(new ScreenRegion(GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)));
