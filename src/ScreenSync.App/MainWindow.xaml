@@ -1,0 +1,48 @@
+<Window x:Class="ScreenSync.App.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ScreenSync" Width="1320" Height="900" MinWidth="1050" MinHeight="760" WindowStartupLocation="CenterScreen">
+ <Grid Background="#101214"><Grid.RowDefinitions><RowDefinition Height="45"/><RowDefinition/></Grid.RowDefinitions>
+  <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="24,0"><DockPanel VerticalAlignment="Center"><TextBlock Text="▥  ScreenSync" FontWeight="SemiBold"/><TextBlock Text="AMBIENT LIGHTING FOR YOUR RACING SPACE" Style="{StaticResource Eyebrow}" HorizontalAlignment="Right"/></DockPanel></Border>
+  <Grid Grid.Row="1"><Grid.ColumnDefinitions><ColumnDefinition Width="180"/><ColumnDefinition/></Grid.ColumnDefinitions>
+   <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,1,0" Padding="16,30"><DockPanel>
+    <Border DockPanel.Dock="Bottom" Background="#171B1F" CornerRadius="9" Padding="14"><StackPanel><TextBlock Text="●  Ceiling strip" Foreground="{StaticResource Accent}" FontSize="12"/><TextBlock x:Name="SidebarDevice" Text="WLED · disconnected" Style="{StaticResource MutedText}" Margin="0,10,0,6" TextWrapping="Wrap"/><TextBlock Text="Uniform color output" Style="{StaticResource MutedText}" FontSize="10"/></StackPanel></Border>
+    <StackPanel><TextBlock Text="YOUR SPACE" Style="{StaticResource Eyebrow}" Margin="12,0,0,24"/><Border Background="#20291A" CornerRadius="8" Padding="12"><TextBlock Text="◉  Ambient lighting" Foreground="{StaticResource Accent}" FontSize="12"/></Border><TextBlock Text="▧  Desktop capture" Style="{StaticResource MutedText}" Margin="12,20"/><TextBlock Text="SDR · Windows" Style="{StaticResource MutedText}" Margin="12,0"/></StackPanel>
+   </DockPanel></Border>
+   <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto"><StackPanel Margin="32,32,32,20">
+    <TextBlock Text="FEEL THE NEXT CORNER" Style="{StaticResource Eyebrow}"/><DockPanel Margin="0,10,0,0"><TextBlock x:Name="StatusText" DockPanel.Dock="Right" Text="● Ready to configure" Foreground="{StaticResource Accent}" VerticalAlignment="Center" FontSize="12"/><TextBlock Text="Your race. In a new light." FontSize="32" FontWeight="SemiBold"/></DockPanel>
+    <TextBlock Text="Bring the track beyond your screens." Style="{StaticResource MutedText}" Margin="0,9,0,26"/>
+    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="292"/></Grid.ColumnDefinitions>
+     <StackPanel>
+      <Border Style="{StaticResource Card}"><StackPanel>
+       <DockPanel><TextBlock Text="Capture your cockpit" FontSize="16" FontWeight="SemiBold"/><TextBlock Text="SDR CAPTURE" Style="{StaticResource Eyebrow}" HorizontalAlignment="Right" VerticalAlignment="Center"/></DockPanel>
+       <Border Background="#10151C" BorderBrush="#343D47" BorderThickness="1" CornerRadius="9" Height="242" Margin="0,20,0,0" ClipToBounds="True"><Grid>
+        <StackPanel x:Name="EmptyPreview" HorizontalAlignment="Center" VerticalAlignment="Center"><TextBlock Text="▧" FontSize="40" Foreground="#55634C" HorizontalAlignment="Center"/><TextBlock Text="Frame the light you want to feel." HorizontalAlignment="Center" Margin="0,14,0,8"/><TextBlock Text="Select a region, then start lighting for a live preview." Style="{StaticResource MutedText}" TextWrapping="Wrap" TextAlignment="Center" Margin="20,0"/></StackPanel>
+        <Image x:Name="CapturePreview" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/>
+        <Border VerticalAlignment="Top" HorizontalAlignment="Left" Background="#C7F67B" Padding="7,4"><TextBlock Text="SELECTED REGION" Foreground="#16200D" FontSize="9" FontWeight="SemiBold"/></Border>
+       </Grid></Border>
+       <TextBlock x:Name="RegionText" Text="No capture region selected" Foreground="{StaticResource Accent}" FontSize="11" Margin="0,14,0,8" TextWrapping="Wrap"/>
+       <TextBlock x:Name="DisplayText" Style="{StaticResource MutedText}" FontSize="10" TextWrapping="Wrap"/>
+       <DockPanel Margin="0,20,0,0"><Button x:Name="SelectButton" DockPanel.Dock="Right" Content="Select region" Click="SelectRegion_Click"/><TextBlock Text="Choose your windshield or dashboard.&#10;Leave bright HUD elements outside." Style="{StaticResource MutedText}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,10,0"/></DockPanel>
+      </StackPanel></Border>
+      <Grid Margin="0,18,0,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+       <Border Style="{StaticResource Card}"><StackPanel><TextBlock Text="CEILING OUTPUT" Style="{StaticResource Eyebrow}"/><Border x:Name="ColorSwatch" Background="#101214" Height="38" CornerRadius="8" Margin="0,18,0,12"/><TextBlock x:Name="ColorText" Text="Waiting for capture" Style="{StaticResource MutedText}" FontSize="11"/><TextBlock Text="One color. Your entire ceiling." Style="{StaticResource MutedText}" FontSize="10" Margin="0,8,0,0"/></StackPanel></Border>
+       <Border Grid.Column="2" Style="{StaticResource Card}"><StackPanel><TextBlock Text="SESSION PERFORMANCE" Style="{StaticResource Eyebrow}"/><TextBlock x:Name="FpsText" Text="— Hz" FontSize="25" Margin="0,15,0,8"/><TextBlock x:Name="TimingText" Text="Processing: — ms" Style="{StaticResource MutedText}" FontSize="11"/><TextBlock x:Name="CpuText" Text="App CPU: —" Style="{StaticResource MutedText}" FontSize="11" Margin="0,5,0,0"/><TextBlock Text="Processing excludes display / LED latency." Style="{StaticResource MutedText}" FontSize="9" TextWrapping="Wrap" Margin="0,8,0,0"/></StackPanel></Border>
+      </Grid>
+     </StackPanel>
+     <Border Grid.Column="2" Style="{StaticResource Card}"><StackPanel>
+      <TextBlock Text="WLED address" FontSize="12" Margin="0,0,0,10"/><TextBox x:Name="HostBox" TextChanged="HostBox_TextChanged" ToolTip="Hostname or IPv4 address, without http://"/><Button x:Name="ConnectButton" Content="Connect to WLED" Click="Connect_Click" Margin="0,10,0,0"/><TextBlock x:Name="DeviceText" Text="Enter your hostname or IP address." Style="{StaticResource MutedText}" FontSize="11" TextWrapping="Wrap" Margin="0,10,0,20"/>
+      <Border Height="1" Background="{StaticResource Line}" Margin="0,0,0,20"/>
+      <DockPanel><TextBlock Text="Maximum brightness" FontSize="12"/><TextBlock x:Name="BrightnessValue" Text="70%" Foreground="{StaticResource Accent}" HorizontalAlignment="Right" FontSize="12"/></DockPanel>
+      <Slider x:Name="BrightnessSlider" Minimum="0" Maximum="100" Value="70" IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="Settings_Changed" ToolTip="Scale the LED output from 0 to 100 percent"/>
+      <DockPanel Margin="0,20,0,0"><TextBlock Text="Smoothing" FontSize="12"/><TextBlock x:Name="SmoothingValue" Text="15 ms" Foreground="{StaticResource Accent}" HorizontalAlignment="Right" FontSize="12"/></DockPanel>
+      <Slider x:Name="SmoothingSlider" Minimum="0" Maximum="200" Value="15" IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="Settings_Changed" ToolTip="Time constant; 0 ms gives the fastest response"/>
+      <TextBlock Text="Color strategy" FontSize="12" Margin="0,20,0,10"/><ComboBox x:Name="StrategyBox" SelectedIndex="0" IsEnabled="False"><ComboBoxItem Content="Linear-light average"/></ComboBox><TextBlock Text="Averages sampled light in linear RGB." Style="{StaticResource MutedText}" FontSize="10" Margin="0,8,0,0" TextWrapping="Wrap"/>
+      <DockPanel Margin="0,20,0,0"><TextBlock Text="Update target" FontSize="12"/><TextBlock x:Name="RateValue" Text="60 Hz" Foreground="{StaticResource Accent}" HorizontalAlignment="Right" FontSize="12"/></DockPanel>
+      <Slider x:Name="RateSlider" Minimum="15" Maximum="120" Value="60" IsSnapToTickEnabled="True" TickFrequency="5" ValueChanged="Settings_Changed"/>
+      <Border BorderBrush="{StaticResource Accent}" BorderThickness="2,0,0,0" Padding="11,0,0,0" Margin="0,22,0,22"><TextBlock Text="Lights return to their previous state when you stop." Style="{StaticResource MutedText}" FontSize="11" TextWrapping="Wrap"/></Border>
+      <Button x:Name="StartButton" Content="▶  Start lighting" Style="{StaticResource Primary}" Click="Start_Click"/>
+     </StackPanel></Border>
+    </Grid>
+    <Border x:Name="MessageBorder" Background="#20251D" CornerRadius="8" Padding="14" Margin="0,18,0,0"><TextBlock x:Name="MessageText" Text="Connect your ceiling strip and select a capture region to get started." TextWrapping="Wrap" FontSize="12" Foreground="#B6C2AE"/></Border>
+   </StackPanel></ScrollViewer>
+  </Grid>
+ </Grid>
+</Window>
