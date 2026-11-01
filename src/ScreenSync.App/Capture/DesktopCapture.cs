@@ -24,13 +24,14 @@ public sealed class DesktopCapture : IScreenCapture
     public Rgb[] Pixels { get; }
     public int SampleWidth { get; }
     public int SampleHeight { get; }
-    public DesktopCapture(ScreenRegion region)
+    public DesktopCapture(ScreenRegion region, int ledCount = 1)
     {
         if (!region.IsValid) throw new ArgumentException("Select a capture region first.");
         _region = region;
         double scale = Math.Min(1, Math.Sqrt(8192.0 / ((double)region.Width * region.Height)));
-        SampleWidth = Math.Max(1, (int)(region.Width * scale));
-        SampleHeight = Math.Max(1, (int)(region.Height * scale));
+        // Preserve horizontal detail for individual LEDs, bounded by actual screen pixels.
+        SampleWidth = Math.Max(Math.Max(1, (int)(region.Width * scale)), Math.Min(region.Width, ledCount));
+        SampleHeight = Math.Max(1, Math.Min((int)(region.Height * scale), 8192 / SampleWidth));
         Pixels = new Rgb[SampleWidth * SampleHeight];
         try
         {

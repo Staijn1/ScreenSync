@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using ScreenSync.Core;
 using ScreenSync.App.Services;
+using ScreenSync.App.Capture;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
@@ -35,6 +36,162 @@ var leds = new Rgb[1000]; mapping.WriteZone(zones[0], new(20, 30, 40), leds);
 Check(leds.All(p => p == new Rgb(20, 30, 40)), "Uniform mapping fills the entire strip");
 mapping.WriteZone(new(region, 2, 3), new(1, 2, 3), leds);
 Check(leds[1].R == 20 && leds[2].R == 1 && leds[4].R == 1 && leds[5].R == 20, "Zone writes leave other LED ranges untouched");
+var spatial = new SpatialFrameRenderer(6, 2, 3, average, new HorizontalStripMapping());
+Rgb red = new(255, 0, 0), green = new(0, 255, 0), blue = new(0, 0, 255);
+Rgb[] screen = [red, red, green, green, blue, blue, red, red, green, green, blue, blue];
+var strip = new Rgb[3];
+spatial.Render(screen, strip, .016, 0, 1);
+Check(strip.SequenceEqual(new[] { red, green, blue }), "Separate screen slices produce separate LED colors");
+spatial.Render(screen, strip, .016, 0, .5, reverse: true);
+Check(strip.SequenceEqual(new Rgb[] { new(0, 0, 128), new(0, 128, 0), new(128, 0, 0) }), "Reversal and brightness apply to every individual LED");
+spatial.Render(new Rgb[12], strip, .016, 100, 1);
+Check(strip[0].R > 0 && strip[0].G == 0 && strip[1].G > 0 && strip[1].B == 0 && strip[2].B > 0 && strip[2].R == 0,
+    "Smoothing histories stay independent and follow screen slices after reversal");
+spatial.Render(new Rgb[12], strip, .016, 0, 1);
+Check(strip.All(p => p == default), "All LEDs respond immediately to black with zero smoothing");
+var tall = new SpatialFrameRenderer(2, 2, 2, average, new HorizontalStripMapping());
+var pair = new Rgb[2];
+tall.Render(new[] { red, blue, blue, red }, pair, .016, 0, 1);
+Check(pair.All(p => p == mixed), "Each LED averages its full vertical slice in linear light");
+var narrow = new SpatialFrameRenderer(2, 1, 5, average, new HorizontalStripMapping());
+var five = new Rgb[5];
+narrow.Render(new[] { red, blue }, five, .016, 0, 1);
+Check(five.SequenceEqual(new[] { red, red, red, blue, blue }), "More LEDs than screen columns reuse valid samples without black gaps");
+var uneven = new SpatialFrameRenderer(5, 1, 2, average, new HorizontalStripMapping());
+uneven.Render(new[] { red, red, blue, blue, blue }, pair, .016, 0, 1);
+Check(pair.SequenceEqual(new[] { red, blue }), "Uneven slice widths include the final screen column without color bleed");
+var single = new SpatialFrameRenderer(6, 2, 1, average, new HorizontalStripMapping());
+var one = new Rgb[1];
+single.Render(screen, one, .016, 0, 1);
+Check(one[0] == average.Calculate(screen), "A single LED still represents the entire selected region");
+Check(!SettingsStore.Parse("{}").ReverseAmbientStrip && SettingsStore.Parse("{\"ReverseAmbientStrip\":true}").ReverseAmbientStrip,
+    "Strip direction defaults left-to-right and loads from saved settings");
+foreach (string name in ColorStrategies.Names)
+{
+    var algorithm = ColorStrategies.Create(name);
+    Check(algorithm.Name == name && algorithm.Calculate([]) == default && algorithm.Calculate(new Rgb[5]) == default,
+        $"{name}: empty input and dark scenes stay black");
+    Check(algorithm.Calculate(Enumerable.Repeat(new Rgb(31, 120, 200), 13).ToArray()) == new Rgb(31, 120, 200),
+        $"{name}: uniform colors round-trip");
+    Check(algorithm.Calculate([red]) == red, $"{name}: a one-sample LED slice stays valid");
+}
+Rgb[] highlight = [new(30, 30, 30), new(30, 30, 30), new(30, 30, 30), new(255, 255, 255)];
+var highlightAverage = average.Calculate(highlight);
+Check(new LuminanceWeightedStrategy(0).Calculate(highlight) == highlightAverage, "Zero highlight weighting matches the baseline");
+Check(new LuminanceWeightedStrategy(1).Calculate(highlight).R > highlightAverage.R
+    && new LuminanceWeightedStrategy(4).Calculate(highlight).R >= new LuminanceWeightedStrategy(1).Calculate(highlight).R,
+    "Luminance weighting increasingly favors highlights");
+Check(new RankedAverageStrategy(true, 25).Calculate(highlight) == new Rgb(255, 255, 255)
+    && new RankedAverageStrategy(true, 100).Calculate(highlight) == highlightAverage,
+    "Brightest percentile selects ranked samples and reaches the baseline at 100 percent");
+Check(new RankedAverageStrategy(true, 1).Calculate([red, green, blue]) == green,
+    "Brightness ranking uses luminance rather than the largest RGB channel");
+Rgb[] outliers = [default, new(90, 90, 90), new(90, 90, 90), new(90, 90, 90), new(255, 255, 255)];
+var unchanged = (Rgb[])outliers.Clone();
+Check(new RankedAverageStrategy(false, 20).Calculate(outliers) == new Rgb(90, 90, 90)
+    && outliers.SequenceEqual(unchanged), "Trimming removes both luminance extremes without mutating captured pixels");
+Check(new RankedAverageStrategy(false, 0).Calculate(outliers) == average.Calculate(outliers)
+    && new RankedAverageStrategy(false, 49).Calculate([red, blue]) == mixed,
+    "Trim endpoints retain at least one sample even in short slices");
+var dominant = new DominantColorStrategy();
+Check(dominant.Calculate([red, red, blue]) == red && dominant.Calculate([blue, blue, red]) == blue,
+    "Dominant color chooses the largest group and clears previous LED history");
+Check(dominant.Calculate([red, blue]) == dominant.Calculate([blue, red]), "Dominant color breaks ties independently of pixel order");
+Check(dominant.Calculate([new(240, 0, 0), red, blue]) == average.Calculate([new(240, 0, 0), red]),
+    "Dominant color groups nearby colors and averages the winning group in linear light");
+var normalizedAlgorithms = SettingsStore.Parse("{\"Strategy\":\"unknown\",\"LuminanceWeight\":9,\"BrightestPercent\":0,\"TrimPercent\":100}");
+Check(normalizedAlgorithms.Strategy == ColorStrategies.Average && normalizedAlgorithms.LuminanceWeight == 4
+    && normalizedAlgorithms.BrightestPercent == 1 && normalizedAlgorithms.TrimPercent == 49, "Algorithm settings fall back safely and clamp parameter ranges");
+var algorithmSettings = new Settings { Strategy = ColorStrategies.Trimmed, LuminanceWeight = 2.5, BrightestPercent = 35, TrimPercent = 15 };
+var restoredAlgorithms = SettingsStore.Parse(System.Text.Json.JsonSerializer.Serialize(algorithmSettings));
+Check(restoredAlgorithms.Strategy == algorithmSettings.Strategy && restoredAlgorithms.LuminanceWeight == 2.5
+    && restoredAlgorithms.BrightestPercent == 35 && restoredAlgorithms.TrimPercent == 15, "Algorithm selection and every parameter survive settings round-trip");
+var history = new SpatialFrameRenderer(1, 2, 1, average, new HorizontalStripMapping());
+history.Render(new Rgb[2], one, .016, 100, 1);
+history.SetStrategy(ColorStrategies.Create(ColorStrategies.Brightest, brightestPercent: 50));
+history.Render(new Rgb[] { default, new(255, 255, 255) }, one, .016, 100, 1);
+Check(one[0].R is > 0 and < 255, "Live algorithm changes preserve smoothing history instead of flashing to the new target");
+
+await Task.Run(() =>
+{
+    var captures = new List<SimulatedCapture>();
+    var initial = new Settings { Region = new(-1920, 100, 2, 2), SmoothingMs = 0, Brightness = 100 };
+    using (var source = new AmbientFrameSource(2, (r, _) =>
+    {
+        var capture = new SimulatedCapture(r.Width, r.Height, Enumerable.Repeat(red, r.Width * r.Height).ToArray());
+        captures.Add(capture); return capture;
+    }))
+    {
+        Check(source.Update(initial) && source.Render(pair, .016) && pair.All(p => p == red), "Ambient worker initializes and renders the selected region");
+        foreach (string name in ColorStrategies.Names)
+        {
+            Check(!source.Update(initial with { Strategy = name }) && source.Render(pair, .016) && pair.All(p => p == red),
+                $"Live switch to {name} renders without recreating capture");
+        }
+        Check(captures.Count == 1 && captures[0].Disposals == 0, "Algorithm switching retains the active capture resources");
+        Check(source.Update(initial with { Region = new(200, -200, 4, 3) }) && source.Render(pair, .016)
+            && captures.Count == 2 && captures[0].Disposals == 1 && source.Capture.SampleWidth == 4 && source.Capture.SampleHeight == 3,
+            "Live region replacement rebuilds dimensions and releases the old capture once");
+        Check(!source.Update(initial with { Region = new(200, -200, 4, 3), Brightness = 50 })
+            && source.Render(pair, .016) && pair.All(p => p == new Rgb(128, 0, 0)), "Live brightness changes keep the replacement capture");
+    }
+    Check(captures.All(c => c.Disposals == 1 && c.OwnerThread == c.DisposeThread), "All capture resources are disposed once on their owning worker");
+});
+
+async Task WaitForAmbient(Func<bool> condition)
+{
+    var deadline = DateTime.UtcNow.AddSeconds(5);
+    while (!condition())
+    {
+        if (DateTime.UtcNow > deadline) throw new Exception("Timed out waiting for ambient worker.");
+        await Task.Delay(10);
+    }
+}
+var liveCaptures = new System.Collections.Concurrent.ConcurrentQueue<SimulatedCapture>();
+var liveSettings = new Settings { Region = new(0, 0, 2, 2), Brightness = 100, SmoothingMs = 0, UpdateHz = 120 };
+var liveSession = new LightingSession(liveSettings, (r, _) =>
+{
+    var capture = new SimulatedCapture(r.Width, r.Height, r.Width == 2 ? new Rgb[] { default, red, new(255, 255, 255), blue } : Enumerable.Repeat(blue, r.Width * r.Height).ToArray());
+    liveCaptures.Enqueue(capture); return capture;
+});
+using (var cancellation = new CancellationTokenSource())
+using (var liveOutput = new AmbientTestOutput())
+{
+    await liveOutput.BeginAsync(cancellation.Token);
+    var run = liveSession.RunAsync(liveOutput, _ => { }, cancellation.Token);
+    try
+    {
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.LastFrame)?[0] == new Rgb(188, 188, 188));
+        liveSession.Update(liveSettings with { Strategy = ColorStrategies.Weighted, LuminanceWeight = 0 });
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.LastFrame)?[1] == mixed);
+        liveSession.Update(liveSettings with { Strategy = ColorStrategies.Weighted, LuminanceWeight = 4 });
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.LastFrame)?[0] == new Rgb(255, 255, 255));
+        Check(liveCaptures.Count == 1, "Changing a running algorithm parameter affects output without recreating capture");
+        liveSession.Update(liveSettings with { Strategy = ColorStrategies.Brightest });
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.LastFrame)?[0] == new Rgb(255, 255, 255));
+        Check(liveCaptures.Count == 1, "Running ambient session switches algorithm on the next frames without restarting capture");
+        liveSession.SetSelectingRegion(true);
+        int sent = Volatile.Read(ref liveOutput.Sends);
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.Sends) >= sent + 3);
+        var firstCapture = liveCaptures.First();
+        int captured = Volatile.Read(ref firstCapture.Reads);
+        sent = Volatile.Read(ref liveOutput.Sends);
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.Sends) >= sent + 3);
+        Check(Volatile.Read(ref firstCapture.Reads) == captured && liveOutput.LastFrame![0] == new Rgb(255, 255, 255),
+            "Region selection freezes captured colors while continuing WLED keepalive frames");
+        liveSession.SetSelectingRegion(false);
+        await WaitForAmbient(() => Volatile.Read(ref firstCapture.Reads) > captured);
+        Check(liveCaptures.Count == 1, "Cancelling selection resumes the existing region");
+        liveSession.Update(liveSettings with { Region = new(-100, 200, 4, 1), Strategy = ColorStrategies.Dominant });
+        await WaitForAmbient(() => Volatile.Read(ref liveOutput.LastFrame)?.All(p => p == blue) == true);
+        Check(liveCaptures.Count == 2 && firstCapture.Disposals == 1 && liveOutput.Begins == 1 && liveOutput.Restores == 0,
+            "Live region change replaces capture and colors without releasing or reacquiring WLED");
+    }
+    finally { cancellation.Cancel(); await run.WaitAsync(TimeSpan.FromSeconds(5)); await liveOutput.RestoreAsync(); }
+    Check(liveCaptures.All(c => c.Disposals == 1 && c.OwnerThread == c.DisposeThread) && liveOutput.Restores == 1,
+        "Stopping after live edits disposes worker captures and permits one final WLED restoration");
+}
+
 var buffer = new byte[1450]; var reconstructed = new byte[3000];
 int packets = 0;
 for (int first = 0; first < leds.Length; first += Ddp.LedsPerPacket)
@@ -49,6 +206,15 @@ for (int first = 0; first < leds.Length; first += Ddp.LedsPerPacket)
     buffer.AsSpan(10, bytes).CopyTo(reconstructed.AsSpan(offset)); packets++;
 }
 Check(packets == 3 && reconstructed[6] == 1 && reconstructed[7] == 2 && reconstructed[8] == 3 && reconstructed[^1] == 40, "Multi-packet LED frame reassembles in RGB order");
+for (int i = 0; i < leds.Length; i++) leds[i] = new((byte)(i % 256), (byte)(i / 256), (byte)(255 - i % 256));
+for (int first = 0; first < leds.Length; first += Ddp.LedsPerPacket)
+{
+    int n = Math.Min(Ddp.LedsPerPacket, leds.Length - first);
+    Ddp.WritePacket(buffer, leds.AsSpan(first, n), first, 8, first + n == leds.Length);
+    buffer.AsSpan(10, n * 3).CopyTo(reconstructed.AsSpan(first * 3));
+}
+Check(Enumerable.Range(0, leds.Length).All(i => reconstructed[i * 3] == leds[i].R && reconstructed[i * 3 + 1] == leds[i].G && reconstructed[i * 3 + 2] == leds[i].B),
+    "DDP preserves every distinct LED color across packet boundaries");
 using (var handler = new FakeWled())
 using (var device = new WledDevice(new HttpClient(handler) { BaseAddress = new Uri("http://wled.invalid/") }, new UdpClient()))
 {
@@ -430,6 +596,31 @@ sealed class SimulatedOutput : IWledOutput
     public Task RestoreAsync() { if (FailRestore) throw new HttpRequestException("Unreachable"); if (HasSavedState) Restores++; HasSavedState = false; return Task.CompletedTask; }
     public Task CheckConnectionAsync(CancellationToken token) => Task.CompletedTask;
     public void Dispose() { }
+}
+
+sealed class AmbientTestOutput : IWledOutput
+{
+    public int LedCount => 2;
+    public string Name => "Ambient test";
+    public bool HasSavedState { get; private set; }
+    public int Sends, Begins, Restores;
+    public Rgb[]? LastFrame;
+    public Task BeginAsync(CancellationToken token) { Begins++; HasSavedState = true; return Task.CompletedTask; }
+    public void Send(ReadOnlySpan<Rgb> leds) { Volatile.Write(ref LastFrame, leds.ToArray()); Interlocked.Increment(ref Sends); }
+    public Task RestoreAsync() { Restores++; HasSavedState = false; return Task.CompletedTask; }
+    public Task CheckConnectionAsync(CancellationToken token) => Task.CompletedTask;
+    public void Dispose() { }
+}
+
+sealed class SimulatedCapture(int width, int height, Rgb[] pixels) : IScreenCapture
+{
+    public Rgb[] Pixels => pixels;
+    public int SampleWidth => width;
+    public int SampleHeight => height;
+    public int OwnerThread { get; } = Environment.CurrentManagedThreadId;
+    public int Disposals, DisposeThread, Reads;
+    public bool Capture() { Interlocked.Increment(ref Reads); return true; }
+    public void Dispose() { Disposals++; DisposeThread = Environment.CurrentManagedThreadId; }
 }
 
 sealed class FakeWled : HttpMessageHandler

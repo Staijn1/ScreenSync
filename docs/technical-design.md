@@ -4,7 +4,7 @@
 
 The user selected **prototype A: Cockpit dashboard** on 2026-10-31. Preserve its navigation rail, dark surfaces, lime accent, prominent capture panel, right-hand lighting controls, and small output/performance panels. Implement as native WPF, with styled controls and a dark Windows title bar. The prototype's demo scene and simulated metrics do not belong in the application. No prototype files were present in the workspace when finishing implementation; the approved decision is captured here rather than recreating the discarded variations.
 
-Target: an SDR borderless racing game spanning three 1920 × 1200 displays without Nvidia Surround; arbitrary physical desktop rectangles, including across display boundaries. Ambient Lighting outputs one sampled colour. Game Integration independently renders same-PC AC/ACC RPM and flags on another WLED controller. HDR, rotated screens, ambient multizone mapping and Windows startup are outside this increment. Game Integration supports per-car profiles and optional game-triggered activation; Ambient Lighting remains manual.
+Target: an SDR borderless racing game spanning three 1920 × 1200 displays without Nvidia Surround; arbitrary physical desktop rectangles, including across display boundaries. Ambient Lighting outputs a separate sampled colour per LED, mapping vertical slices of the selected rectangle from left to right across the strip, with an optional direction reversal. Game Integration independently renders same-PC AC/ACC RPM and flags on another WLED controller. HDR, rotated screens, perimeter strip layouts and Windows startup are outside this increment. Game Integration supports per-car profiles and optional game-triggered activation; Ambient Lighting remains manual.
 
 ## Pipeline and module boundaries
 
@@ -12,33 +12,36 @@ Target: an SDR borderless racing game spanning three 1920 × 1200 displays witho
 
 - `ScreenSync.Core` has no GUI or Windows dependencies. It owns RGB values, physical regions, color strategies, spatial zones, smoothing, and DDP packet construction.
 - `ScreenSync.App/Capture` owns DXGI Desktop Duplication and the physical-coordinate selection overlay. Only outputs intersecting the rectangle are duplicated; each uses a device on its own adapter. This supports displays on different GPUs without requiring shared textures.
-- `LightingSession` creates one capture source and smoother per spatial zone, then fills that zone's LED range. The uniform mapping currently returns one zone covering every LED. This is deliberately more than a `color → whole strip` interface: future mappings can return different screen regions and LED ranges while retaining the same color strategies and transport.
+- `LightingSession` captures the selected rectangle once per frame. `SpatialFrameRenderer` partitions this shared sample grid through `HorizontalStripMapping`, averages each vertical slice independently and maintains one smoother per LED. Scratch storage, zone definitions and LED frames are reused; reversal is applied after smoothing.
 - `WledDevice` resolves the hostname once per connection and uses the resulting IPv4 address for both HTTP configuration and DDP. The sender consumes a complete RGB LED frame; it is already independent of whether that frame contains one or many colors.
 - The WPF window owns session lifetime and state. UI changes publish immutable settings to the worker. No capture resource is touched from the UI thread.
 
-The strategy interface consumes sampled pixels and returns one color. It does not assign LED positions. Add strategies by implementing `IColorStrategy`, then supply the selected implementation when starting a session. The current strategy field shows the implemented linear-light average; it deliberately offers no unimplemented algorithms. To add multicolor output, implement an `ISpatialMapping` returning several `LightingZone` values. Start with a small zone count; overlapping DXGI duplications should then be consolidated by output in a shared capture pass to avoid duplicated GPU work. Multicolor support is an extension seam, not a completed feature.
+The strategy interface consumes sampled pixels and returns one color, independently of LED positions. `ISpatialMapping` defines zones in sample coordinates. `HorizontalStripMapping` assigns one vertical slice per LED; `UniformMapping` remains available for whole-region averaging. When there are more LEDs than screen columns, adjacent LEDs reuse a column. Linear-light averaging runs independently for each slice, so different parts of the screen retain their colors.
 
-## First algorithm and alternatives
+## Color algorithms and live updates
 
 **Linear-light average** is the baseline. Decode 8-bit SDR RGB through a 256-entry sRGB lookup table, average each channel in linear light, then encode the result back into RGB. Uniform-color scenes round-trip, black remains black, and bright light contributes more than an average of encoded RGB values. The rectangle should exclude HUDs and unrelated scenery; a generic pixel algorithm cannot identify a streetlight semantically. The SDR desktop is treated as sRGB, without per-display ICC transforms or LED color calibration.
 
-Potential strategies, all using the same interface:
+Implemented strategies, all using the same interface (in addition to the baseline):
 
 | Strategy | Purpose | Tradeoff |
 | --- | --- | --- |
-| Luminance-weighted mean | Give bright pixels extra influence | Can overreact to HUDs, signs and headlights; may over-brighten a small highlight |
+| Luminance-weighted average | Give bright pixels extra influence | Can overreact to HUDs, signs and headlights; may over-brighten a small highlight |
 | Brightest percentile | Isolate bright lights against a dark scene | Sudden membership changes can flicker; sparse highlights can dominate |
-| Dominant color / histogram | Produce a stable scene hue | May discard the small bright streetlight that matters most |
-| Temporal light-increase emphasis | Emphasize passing light pulses | Needs history, noise rejection and explicit reset rules; can exaggerate camera/exposure changes |
-| Percentile-clipped average | Suppress isolated outliers | May suppress the desired streetlight pulse |
+| Dominant color | Produce a stable scene hue | May discard the small bright streetlight that matters most |
+| Trimmed average | Suppress isolated outliers | May suppress the desired streetlight pulse |
 
-Smooth encoded output with a time-based exponential filter (`alpha = 1 - exp(-dt/tau)`), default tau 15 ms, adjustable 0–200 ms. Zero means immediate response. Smoothing is per zone and reset per session. Brightness scales the filtered output at the end and responds immediately to a brightness-control change. There is no minimum-brightness floor. LED gamma, WLED brightness limiting, white balance and physical placement affect perceived output; calibrate against the real strip before considering a separate LED transfer curve.
+`ColorStrategies` supplies a shared name catalog, unknown-name fallback and strategy factory. Luminance uses linear RGB with coefficients 0.2126/0.7152/0.0722. Weighted averaging uses luminance^strength (0–4); zero strength gives equal weights and all-black input stays black. Ranked strategies sort complete RGB samples by luminance using reusable storage: brightest-percentile keeps ceil(N*p/100), while trimming discards floor(N*p/100) from each end, capped at 49%. Dominant color uses 512 RGB buckets (3 bits/channel) and averages the winning bucket in linear light; ties choose the lowest bucket index. The histogram is cleared between LED slices. These strategies operate on the existing sparse sample grid, so short slices limit percentile granularity.
+
+`AmbientFrameSource` owns capture and rendering resources on the worker. Immutable settings are read each iteration. A strategy/parameter change replaces only the strategy and keeps smoothing history. A region change disposes the old capture, creates new capture/mapping/smoothing resources and restarts the three-second first-frame timeout, without reacquiring WLED or overwriting its saved state. Errors use the existing session restoration path. While the region selector is open, the worker sends its last LED frame to keep realtime output alive; selection cancellation resumes the previous capture. UI reports include the region to reject stale previews. Game Integration continues independently throughout.
+
+Smooth encoded output with a time-based exponential filter (`alpha = 1 - exp(-dt/tau)`), default tau 15 ms, adjustable 0–200 ms. Zero means immediate response. Smoothing is per zone and resets on session start or region change, while algorithm changes preserve it. Brightness scales the filtered output at the end and responds immediately to a brightness-control change. There is no minimum-brightness floor. LED gamma, WLED brightness limiting, white balance and physical placement affect perceived output; calibrate against the real strip before considering a separate LED transfer curve.
 
 ## Latency and resource budget
 
 One dedicated background worker performs capture, calculations and UDP sending sequentially. The WPF dispatcher remains responsive; there are no parallel pixel loops or per-frame tasks. HTTP/DNS setup and restoration use asynchronous I/O. After an overrun the worker samples the latest available desktop rather than queuing stale frames. Target 60 Hz by default, configurable 15–120 Hz. Actual timing depends on Windows scheduling, GPU contention, network and strip length; no end-to-end latency guarantee is made.
 
-The GPU copies only the ROI intersection into a reusable CPU-readable staging texture per output. CPU reads at most 8,192 evenly spaced points in a global grid, preserving proportional area contributions across monitors. Gaps between displays count as black. Static outputs retain their last samples; asynchronous outputs are not frame-locked. A missing first frame times out. DXGI device/access loss (lock screen, display reconfiguration, driver reset) ends the session and triggers restoration; unlock/reselect as needed and start again.
+The GPU copies only the ROI intersection into a reusable CPU-readable staging texture per output. A regular grid preserves horizontal detail up to the LED count, bounded by physical region width; its height is reduced to keep roughly 8,192 samples (at least one row for wider regions). Gaps between displays count as black. Static outputs retain their last samples; asynchronous outputs are not frame-locked. A missing first frame times out. DXGI device/access loss ends the session and triggers restoration; unlock/reselect as needed and start again.
 
 **Tradeoff:** cropping reduces readback compared with full-display capture, but staging copy bandwidth still grows with ROI area. Sparse CPU sampling does not reduce that GPU readback. GPU downsampling/compute reduction is a future optimization if profiling large regions shows material impact; avoid adding shaders and synchronization complexity without evidence. For the initial version, choose a small cockpit rectangle rather than the whole 5760 × 1200 desktop.
 

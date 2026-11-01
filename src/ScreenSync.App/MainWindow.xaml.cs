@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private bool _initialized, _connecting, _running, _allowClose, _closing, _restoreFailed;
     private int _pendingReport;
     private bool _ambientLive, _ambientError;
+    private bool _selectingRegion;
     private readonly ILogger _log = Log.ForContext<MainWindow>().ForContext("Output", "AmbientLighting");
     private string? _loggedState;
     private long _nextDebugAt;
@@ -32,6 +33,12 @@ public partial class MainWindow : Window
         BrightnessSlider.Value = _settings.Brightness;
         SmoothingSlider.Value = _settings.SmoothingMs;
         RateSlider.Value = _settings.UpdateHz;
+        ReverseStripBox.IsChecked = _settings.ReverseAmbientStrip;
+        StrategyBox.ItemsSource = ColorStrategies.Names;
+        StrategyBox.SelectedItem = _settings.Strategy;
+        WeightSlider.Value = _settings.LuminanceWeight;
+        BrightestSlider.Value = _settings.BrightestPercent;
+        TrimSlider.Value = _settings.TrimPercent;
         DisplayText.Text = GetDisplaySummary();
         GameIntegrationPage.Configure(_settings.GameIntegration, integration => { _settings = _settings with { GameIntegration = integration }; if (_initialized) SaveSettings(); });
         GameIntegrationPage.StateChanged += state => { SetIndicator(GameIntegrationLive, state); RefreshSidebar(); };
@@ -52,7 +59,7 @@ public partial class MainWindow : Window
     {
         HostBox.IsEnabled = !_closing && !_running && !_connecting && !_restoreFailed;
         ConnectButton.IsEnabled = !_running && !_connecting && !_restoreFailed;
-        SelectButton.IsEnabled = !_running && !_connecting && !_restoreFailed;
+        SelectButton.IsEnabled = !_connecting && !_restoreFailed && !_selectingRegion;
         StartButton.IsEnabled = !_connecting && (_restoreFailed || _running || (_device is not null && _settings.Region.IsValid));
         StartButton.Content = _restoreFailed ? "Retry restoration" : _running ? "■  Stop lighting" : "▶  Start lighting";
         StatusText.Text = _restoreFailed ? "● Restoration pending" : _running ? "● Lighting active" : _device is not null ? "● Ready to drive" : "● Ready to configure";
@@ -93,6 +100,8 @@ public partial class MainWindow : Window
 
     private void SelectRegion_Click(object sender, RoutedEventArgs e)
     {
+        _selectingRegion = true;
+        _session?.SetSelectingRegion(true);
         Hide();
         try
         {
@@ -100,12 +109,13 @@ public partial class MainWindow : Window
             if (selector.ShowDialog() == true)
             {
                 _settings = _settings with { Region = selector.SelectedRegion };
+                _session?.Update(_settings);
                 CapturePreview.Source = null; EmptyPreview.Visibility = Visibility.Visible;
                 RefreshRegion(); SaveSettings();
-                Message("Capture region saved. Start lighting to see its live preview.");
+                Message(_running ? "Capture region updated. Lighting continues with the new selection." : "Capture region saved. Start lighting to see its live preview.");
             }
         }
-        finally { Show(); Activate(); RefreshControls(); }
+        finally { _selectingRegion = false; _session?.SetSelectingRegion(false); Show(); Activate(); RefreshControls(); }
     }
 
     private void RefreshRegion()
@@ -117,10 +127,26 @@ public partial class MainWindow : Window
     private void Settings_Changed(object sender, RoutedEventArgs e)
     {
         if (!_initialized) return;
-        _settings = _settings with { Brightness = (int)BrightnessSlider.Value, SmoothingMs = (int)SmoothingSlider.Value, UpdateHz = (int)RateSlider.Value };
+        _settings = _settings with { Brightness = (int)BrightnessSlider.Value, SmoothingMs = (int)SmoothingSlider.Value, UpdateHz = (int)RateSlider.Value, ReverseAmbientStrip = ReverseStripBox.IsChecked == true,
+            Strategy = StrategyBox.SelectedItem as string ?? ColorStrategies.Average, LuminanceWeight = WeightSlider.Value,
+            BrightestPercent = (int)BrightestSlider.Value, TrimPercent = (int)TrimSlider.Value };
         BrightnessValue.Text = $"{_settings.Brightness}%";
         SmoothingValue.Text = $"{_settings.SmoothingMs} ms";
         RateValue.Text = $"{_settings.UpdateHz} Hz";
+        WeightValue.Text = $"Highlight weighting: {_settings.LuminanceWeight:F1}";
+        BrightestValue.Text = $"Average brightest {_settings.BrightestPercent}%";
+        TrimValue.Text = $"Trim {_settings.TrimPercent}% from each end";
+        WeightOptions.Visibility = _settings.Strategy == ColorStrategies.Weighted ? Visibility.Visible : Visibility.Collapsed;
+        BrightestOptions.Visibility = _settings.Strategy == ColorStrategies.Brightest ? Visibility.Visible : Visibility.Collapsed;
+        TrimOptions.Visibility = _settings.Strategy == ColorStrategies.Trimmed ? Visibility.Visible : Visibility.Collapsed;
+        StrategyDescription.Text = _settings.Strategy switch
+        {
+            ColorStrategies.Weighted => "Favors brighter pixels. Higher weighting emphasizes highlights; HUDs may dominate.",
+            ColorStrategies.Brightest => "Uses only the brightest samples. Strong passing lights, with more potential flicker.",
+            ColorStrategies.Dominant => "Uses the most common color group. Preserves scene hues but may miss small lights.",
+            ColorStrategies.Trimmed => "Removes the darkest and brightest samples. Calmer output, with weaker highlights.",
+            _ => "Averages each screen slice in linear RGB. Balanced response to the whole scene."
+        };
         _session?.Update(_settings);
     }
 
@@ -149,8 +175,9 @@ public partial class MainWindow : Window
             Message("Starting desktop capture and saving WLED state…");
             await device.BeginAsync(token);
             _session = new(_settings);
+            _session.SetSelectingRegion(_selectingRegion);
             Message("Lighting active. Your selected screen region controls the ambient strip.");
-            await _session.RunAsync(device, new LinearAverageStrategy(), new UniformMapping(), Report, token);
+            await _session.RunAsync(device, Report, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { _log.Error(ex, "Ambient lighting session failed"); failure = ex.Message; }
@@ -187,10 +214,18 @@ public partial class MainWindow : Window
         {
             try
             {
-                var c = stats.Color;
+                if (_selectingRegion || stats.Region != _settings.Region || !_running) return;
                 if (_running) { _ambientLive = true; RefreshControls(); }
-                ColorSwatch.Background = new SolidColorBrush(Color.FromRgb(c.R, c.G, c.B));
-                ColorText.Text = $"RGB {c.R} / {c.G} / {c.B}";
+                var stripBytes = new byte[stats.Leds.Length * 3];
+                for (int i = 0; i < stats.Leds.Length; i++)
+                {
+                    stripBytes[i * 3] = stats.Leds[i].B;
+                    stripBytes[i * 3 + 1] = stats.Leds[i].G;
+                    stripBytes[i * 3 + 2] = stats.Leds[i].R;
+                }
+                var strip = BitmapSource.Create(stats.Leds.Length, 1, 96, 96, PixelFormats.Bgr24, null, stripBytes, stripBytes.Length);
+                strip.Freeze(); StripPreview.Source = strip;
+                ColorText.Text = $"{stats.Leds.Length:N0} LEDs · individual colors";
                 FpsText.Text = $"{stats.FramesPerSecond:F0} Hz";
                 TimingText.Text = $"Processing: {stats.ProcessingMs:F1} ms";
                 CpuText.Text = $"App CPU: {stats.CpuPercent:F1}%";
@@ -236,7 +271,7 @@ public partial class MainWindow : Window
         bool integration = GameIntegrationPage.Visibility == Visibility.Visible;
         SidebarTitle.Text = integration ? "Game Integration" : "Ambient Lighting";
         SidebarDevice.Text = integration ? GameIntegrationPage.DeviceSummary : _device is null ? "WLED · disconnected" : DeviceText.Text;
-        SidebarDescription.Text = integration ? "RPM + race flags" : "Uniform color output";
+        SidebarDescription.Text = integration ? "RPM + race flags" : "Individual LED colors";
     }
     private static void SetIndicator(System.Windows.Controls.TextBlock indicator, string state)
     {

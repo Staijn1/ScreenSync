@@ -12,7 +12,11 @@ public sealed record Settings
     public int Brightness { get; init; } = 70;
     public int SmoothingMs { get; init; } = 15;
     public int UpdateHz { get; init; } = 60;
+    public bool ReverseAmbientStrip { get; init; }
     public string Strategy { get; init; } = "Linear-light average";
+    public double LuminanceWeight { get; init; } = 1;
+    public int BrightestPercent { get; init; } = 20;
+    public int TrimPercent { get; init; } = 10;
     public GameIntegrationSettings GameIntegration { get; init; } = new();
 }
 
@@ -36,7 +40,10 @@ public static class SettingsStore
         if (root is JsonObject obj && !obj.ContainsKey(nameof(Settings.GameIntegration)) && obj.TryGetPropertyValue("Desk", out var previous))
             obj[nameof(Settings.GameIntegration)] = previous?.DeepClone();
         var s = root?.Deserialize<Settings>() ?? new();
-        return s with { Brightness = Math.Clamp(s.Brightness, 0, 100), SmoothingMs = Math.Clamp(s.SmoothingMs, 0, 200), UpdateHz = Math.Clamp(s.UpdateHz, 15, 120), GameIntegration = (s.GameIntegration ?? new()).Normalize() };
+        return s with { Brightness = Math.Clamp(s.Brightness, 0, 100), SmoothingMs = Math.Clamp(s.SmoothingMs, 0, 200), UpdateHz = Math.Clamp(s.UpdateHz, 15, 120),
+            Strategy = ColorStrategies.Normalize(s.Strategy), LuminanceWeight = Math.Clamp(s.LuminanceWeight, 0, 4),
+            BrightestPercent = Math.Clamp(s.BrightestPercent, 1, 100), TrimPercent = Math.Clamp(s.TrimPercent, 0, 49),
+            GameIntegration = (s.GameIntegration ?? new()).Normalize() };
     }
     public static void Save(Settings settings)
     {

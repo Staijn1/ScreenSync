@@ -68,6 +68,23 @@ internal static class Program
             return;
         }
         var window = new MainWindow { Width = 1320, Height = 900 };
+        if (args.Contains("--algorithm-check"))
+        {
+            var selector = (ComboBox)window.FindName("StrategyBox");
+            if (!selector.IsEnabled || selector.Items.Count != 5) throw new Exception("Algorithm selector is unavailable.");
+            foreach (string name in ColorStrategies.Names)
+            {
+                selector.SelectedItem = name;
+                if (string.IsNullOrWhiteSpace(((TextBlock)window.FindName("StrategyDescription")).Text)) throw new Exception("Algorithm has no explanation.");
+                foreach (var (panel, expected) in new[] { ("WeightOptions", ColorStrategies.Weighted), ("BrightestOptions", ColorStrategies.Brightest), ("TrimOptions", ColorStrategies.Trimmed) })
+                    if ((((FrameworkElement)window.FindName(panel)).Visibility == Visibility.Visible) != (name == expected))
+                        throw new Exception($"Incorrect parameter controls for {name}.");
+            }
+            selector.SelectedItem = ColorStrategies.Weighted;
+            Console.WriteLine("All five algorithm selections update their descriptions and parameter controls.");
+        }
+        string? strategyArgument = args.FirstOrDefault(a => a.StartsWith("--strategy="));
+        if (strategyArgument is not null) ((ComboBox)window.FindName("StrategyBox")).SelectedItem = strategyArgument[11..];
         if (args.Contains("--icon-check"))
         {
             if (window.Icon is null) throw new Exception("Main window has no taskbar icon.");

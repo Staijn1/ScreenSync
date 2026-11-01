@@ -14,8 +14,23 @@ Or open `ScreenSync.sln` in Rider or Visual Studio and run `ScreenSync.App`.
 
 1. Enter the WLED hostname (such as `wled.local`) or IPv4 address and click **Connect to WLED**. If hostname resolution fails, use the IP address. The LED count is read from the device; connecting does not change its state.
 2. Click **Select region**, then drag a rectangle over your game's windshield/dashboard. Press Esc to cancel. The app hides during selection. Coordinates are physical desktop pixels and can cross monitor boundaries or include negative monitor coordinates; Nvidia Surround is not required.
-3. Click **Start lighting**. Adjust maximum brightness, smoothing, and update target while running. The preview shows the actual sampled region at five updates per second. All LEDs receive the same color.
-4. Stop lighting or close the app to restore WLED's previous state. If restoration fails, the app retains the snapshot in memory and provides **Retry restoration**. Closing waits for restoration; the app stays open if the device remains unreachable.
+3. Click **Start lighting**. Adjust maximum brightness, smoothing, and update target while running. The preview shows the actual sampled region at five updates per second. Each LED receives its own color from a vertical slice of the selected region, ordered left to right across the strip. Enable **Reverse strip direction** if the first LED is on the right. The ambient output preview shows the transmitted colors in LED order (first LED on the left).
+4. You can change **Color strategy** and its parameters while lighting is active. **Select region** also stays available: the strip holds its last colors while you draw, then follows the new region. Press Esc to keep the previous selection.
+5. Stop lighting or close the app to restore WLED's previous state. If restoration fails, the app retains the snapshot in memory and provides **Retry restoration**. Closing waits for restoration; the app stays open if the device remains unreachable.
+
+Ambient Lighting offers five algorithms, independently applied to each LED slice:
+
+| Algorithm | Adjustable setting | Behavior |
+| --- | --- | --- |
+| Linear-light average | None | Balanced average of all sampled light |
+| Luminance-weighted average | Highlight weighting 0–4; default 1 | Weights linear RGB by luminance raised to this power; 0 matches the baseline |
+| Brightest-percentile average | Brightest 1–100%; default 20% | Averages the brightest samples by linear luminance; 100% matches the baseline |
+| Dominant color | None | Averages the largest group in a 3-bit-per-channel color histogram; small lights may disappear |
+| Trimmed average | Trim 0–49% per end; default 10% | Discards dark and bright extremes before averaging; 0% matches the baseline |
+
+Switching algorithms preserves smoothing history. Changing the region resets that history for the new geometry. With very short sample slices, percentile and trim settings are rounded to whole samples; at least one sample is always retained. Choices and parameters are saved with the other lighting settings. If a new capture cannot start, the normal session error/restoration behavior applies.
+
+For a practical comparison, replay the same day, night and tunnel footage with a fixed region, brightness, update rate and smoothing. Switch algorithms during repeats, then compare the actual illuminated surface for color match, passing-light response, flicker and comfort. Tune parameters first, then smoothing; watch processing time and achieved update rate for performance differences. Physical latency still requires observing both screen and strip together.
 
 WLED must be reachable via HTTP port 80 and UDP port 4048. Use a **separate controller for each output**, with conventional RGB strips and default realtime LED mapping/offset. ScreenSync refuses simultaneous use of the same controller (including hostnames resolving to the same IPv4 address). In WLED's Sync Interfaces settings, enable realtime reception, use zero LED offset / default DDP addressing, disable **Use main segment only** for whole-strip output, and set a finite realtime timeout. Segment-only mapping, DMX offsets, or custom LED maps can change where received pixels appear. An already-active realtime sender is refused.
 
