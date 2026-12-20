@@ -108,7 +108,14 @@ public partial class GameIntegrationPanel : UserControl
         if (report.Frame is { } frame)
         {
             _frame = frame;
-            CarText.Text = $"{(frame.Game == RacingGame.AssettoCorsa ? "Assetto Corsa" : "Competizione")} · {frame.Car}";
+            string gameName = frame.Game switch
+            {
+                RacingGame.AssettoCorsa => "Assetto Corsa",
+                RacingGame.Competizione => "Competizione",
+                RacingGame.AssettoCorsaEvo => "Assetto Corsa EVO",
+                _ => frame.Game.ToString()
+            };
+            CarText.Text = $"{gameName} · {frame.Car}";
             var flag = TelemetryRenderer.Flag(frame);
             TelemetryText.Text = $"{frame.Rpm:N0} / {frame.MaxRpm:N0} RPM · Gear {(frame.Gear == -1 ? "R" : frame.Gear == 0 ? "N" : frame.Gear)} · {flag}{(frame.YellowSectors != 0 ? $" · Sector yellow {frame.YellowSectors:B3}" : "")}";
             string key = GameIntegrationSettings.ProfileKey(frame.Game, frame.Car);
@@ -118,7 +125,7 @@ public partial class GameIntegrationPanel : UserControl
             ProfileText.Text = $"{frame.Car} · {(overridden ? "Override" : "Estimated")} cue: {TelemetryRenderer.ShiftRpm(frame, profile):N0} RPM · Top gear {profile.TopGear}";
             ProfileControls.IsEnabled = true;
         }
-        else { CarText.Text = "Waiting for AC or ACC"; TelemetryText.Text = "RPM —   ·   Gear —   ·   Flag —"; ProfileControls.IsEnabled = false; }
+        else { CarText.Text = "Waiting for game telemetry"; TelemetryText.Text = "RPM —   ·   Gear —   ·   Flag —"; ProfileControls.IsEnabled = false; }
         DrawPreview();
     }
     private void LoadProfile(TelemetryFrame frame)

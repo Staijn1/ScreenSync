@@ -1,6 +1,6 @@
 namespace ScreenSync.Core;
 
-public enum RacingGame { Auto, AssettoCorsa, Competizione }
+public enum RacingGame { Auto, AssettoCorsa, Competizione, AssettoCorsaEvo }
 public enum RaceFlag { None, Blue, Yellow, Black, White, Chequered, Penalty, Green, Orange, Red }
 
 public sealed record TelemetryFrame(RacingGame Game, string Car, int Rpm, int MaxRpm, int Gear,

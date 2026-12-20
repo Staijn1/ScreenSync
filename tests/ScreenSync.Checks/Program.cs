@@ -392,7 +392,7 @@ using (var sv = sm.CreateViewAccessor())
     (RacingGame Game, string Key, bool Ambiguous) detected = (RacingGame.Competizione, "acc1", false);
     Put(info, 412, 10000); Put(graphics, 1256, 0); Put(graphics, 4, 2);
     pv.WriteArray(0, physics, 0, physics.Length); gv.WriteArray(0, graphics, 0, graphics.Length); sv.WriteArray(0, info, 0, info.Length);
-    using var reader = new GameTelemetry(() => detected, () => now, mapPrefix);
+    using var reader = new GameTelemetry(_ => detected, () => now, _ => mapPrefix);
     Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "New mappings wait for advancing packets before claiming live data");
     pv.Write(0, 1); gv.Write(0, 1); now = 50;
     Check(reader.Read(RacingGame.Auto).Frame?.Live == true, "Advancing physics and graphics packets activate real mapping reads");
@@ -406,13 +406,55 @@ using (var sv = sm.CreateViewAccessor())
     Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "Fresh replay packets never count as live driving");
     now = 3000; detected = (RacingGame.Auto, "", true);
     var ambiguous = reader.Read(RacingGame.Auto);
-    Check(!ambiguous.GamePresent && ambiguous.Frame is null && ambiguous.Message.Contains("Both games"), "Simultaneous AC and ACC are refused instead of guessing shared-map ownership");
+    Check(!ambiguous.GamePresent && ambiguous.Frame is null && ambiguous.Message.Contains("Multiple games"), "Simultaneous AC and ACC are refused instead of guessing shared-map ownership");
     now = 3600; detected = (RacingGame.Competizione, "acc2", false);
     var filtered = reader.Read(RacingGame.AssettoCorsa);
     Check(filtered.Frame is null && !filtered.GamePresent && filtered.RunKey == "acc2", "Manual selection ignores other games without treating a filter change as a new launch");
     now = 4200; detected = (RacingGame.Auto, "", false);
     Check(!reader.Read(RacingGame.Auto).GamePresent, "Game exit closes mappings even when an external handle keeps them alive");
 }
+// EVO publishes the rev limit in physics and the car ID and flags in graphics.
+string evoPrefix = $"Local\\ScreenSync.Evo.{Guid.NewGuid():N}_";
+using (var pm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(evoPrefix + "physics", 4096))
+using (var gm = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(evoPrefix + "graphics", 8192))
+using (var pv = pm.CreateViewAccessor())
+using (var gv = gm.CreateViewAccessor())
+{
+    pv.Write(16, 4); pv.Write(20, 8500); pv.Write(588, 9000);
+    gv.Write(4, 2); gv.Write(2404, 4); gv.Write(2408, 3);
+    var carId = System.Text.Encoding.UTF8.GetBytes("evo_test_car\0");
+    gv.WriteArray(3086, carId, 0, carId.Length);
+
+    long now = 0;
+    var detected = (RacingGame.AssettoCorsaEvo, "evo1", false);
+    using var reader = new GameTelemetry(_ => detected, () => now,
+        game => game == RacingGame.AssettoCorsaEvo ? evoPrefix : mapPrefix);
+    Check(!reader.Read(RacingGame.AssettoCorsa).GamePresent, "A legacy selection ignores EVO");
+    Check(reader.Read(RacingGame.Auto).Frame?.Live == false, "Automatic detection recognizes EVO and waits for fresh packets");
+    pv.Write(0, 1); gv.Write(0, 1); now = 50;
+    var evo = reader.Read(RacingGame.AssettoCorsaEvo).Frame;
+    Check(evo is { Game: RacingGame.AssettoCorsaEvo, Live: true, Car: "evo_test_car", Rpm: 8500, MaxRpm: 9000, Gear: 3,
+        DriverFlag: RaceFlag.Blue, GlobalFlag: RaceFlag.Red } && TelemetryRenderer.Flag(evo) == RaceFlag.Red,
+        "EVO decodes live telemetry and flag priority without a legacy static map");
+    var evoOutput = new SimulatedOutput();
+    using var integration = new GameIntegrationController(new() { AutoStart = true }, _ => { }, reader,
+        (_, _) => Task.FromResult<IWledOutput>(evoOutput));
+    await integration.StepAsync();
+    Check(evoOutput.HasSavedState && integration.Snapshot().State == "LIVE", "Fresh EVO telemetry auto-starts WLED output");
+
+    gv.Write(4, 3); gv.Write(0, 2); pv.Write(588, -1); pv.Write(0, 2); now = 100;
+    await integration.StepAsync();
+    Check(!evoOutput.HasSavedState && evoOutput.Restores == 1, "EVO pause restores WLED immediately even with an invalid physics sample");
+    gv.Write(4, 2); gv.Write(0, 3); pv.Write(588, 9000); pv.Write(0, 3); now = 150;
+    await integration.StepAsync();
+    Check(evoOutput.HasSavedState, "EVO resumes WLED output with fresh packets");
+    now = 1150;
+    await integration.StepAsync();
+    Check(!evoOutput.HasSavedState && evoOutput.Restores == 2, "Stale EVO packets restore WLED");
+    detected = (RacingGame.Auto, "", false); now = 1650;
+    Check(!reader.Read(RacingGame.Auto).GamePresent, "EVO exit wins over lingering shared-memory maps");
+}
+
 // Exercise the actual named-map reader -> controller -> renderer chain during
 // an engine-stop transition, without sending anything to a physical controller.
 foreach (var game in new[] { RacingGame.AssettoCorsa, RacingGame.Competizione })
@@ -427,7 +469,7 @@ foreach (var game in new[] { RacingGame.AssettoCorsa, RacingGame.Competizione })
     sv.Write(412, 8750); var carBytes = System.Text.Encoding.Unicode.GetBytes("engine_stop_car\0"); sv.WriteArray(68, carBytes, 0, carBytes.Length);
     long engineTime = 0; int enginePacket = 0;
     var engineDetected = (Game: game, Key: "engine-run", Ambiguous: false);
-    using var engineSource = new GameTelemetry(() => engineDetected, () => engineTime, enginePrefix);
+    using var engineSource = new GameTelemetry(_ => engineDetected, () => engineTime, _ => enginePrefix);
     var engineOutput = new SimulatedOutput();
     using var engineIntegration = new GameIntegrationController(new() { Host = "unused.invalid" }, _ => { }, engineSource, (_, _) => Task.FromResult<IWledOutput>(engineOutput));
     async Task EngineStep(int rpm, int maximum)
