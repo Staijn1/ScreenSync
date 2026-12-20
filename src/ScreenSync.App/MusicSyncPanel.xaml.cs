@@ -36,7 +36,7 @@ public partial class MusicSyncPanel : UserControl
         InitializeComponent();
         ColorWheel.ColorChanged += color =>
         {
-            if (!IsPlaying) return;
+            if (!IsPlaying || _changingEffectPreset || _savingEffectCopy) return;
             _pendingColor = color;
             StartOutputChanges();
         };
@@ -217,9 +217,13 @@ public partial class MusicSyncPanel : UserControl
         if (_restoringPresetSelection || PresetBox.SelectedValue is not int preset) return;
         if (_startingOrPlaying)
         {
-            if (!IsPlaying) return;
+            if (!IsPlaying || _savingEffectCopy) return;
             _pendingPreset = preset;
             _pendingColor = null;
+            _pendingEffects.Clear();
+            _changingEffectPreset = true;
+            EffectCopyNamePanel.Visibility = Visibility.Collapsed;
+            RefreshControls();
             StartOutputChanges();
             return;
         }
@@ -284,6 +288,8 @@ public partial class MusicSyncPanel : UserControl
             {
                 _pendingPreset = null;
                 await ChangePresetAsync(device, preset, token);
+                _changingEffectPreset = _pendingPreset is not null;
+                RefreshControls();
             }
             else if (_pendingColor is { } color)
             {
@@ -292,10 +298,29 @@ public partial class MusicSyncPanel : UserControl
                 catch (Exception ex)
                 {
                     _log.Warning(ex, "Could not update the WLED color");
+                    AbortUnsentEffectCopy();
                     if (!token.IsCancellationRequested) Report("LIVE", $"Could not update the color. {ex.Message}");
                 }
                 // A drag produces more events than a WLED controller needs.
                 await Task.Delay(60);
+            }
+            else if (_pendingEffects.Count > 0)
+            {
+                var (segment, values) = _pendingEffects.First();
+                _pendingEffects.Remove(segment);
+                try { await device.ChangeMusicEffectAsync(segment, values, CancellationToken.None); }
+                catch (Exception ex)
+                {
+                    _log.Warning(ex, "Could not update WLED effect settings");
+                    AbortUnsentEffectCopy();
+                    if (!token.IsCancellationRequested) Report("LIVE", $"Could not apply the effect settings. {ex.Message}");
+                }
+                await Task.Delay(60);
+            }
+            else if (_pendingEffectCopy is { } name)
+            {
+                _pendingEffectCopy = null;
+                await SaveEffectCopyAsync(device, name, token);
             }
             else return;
         }
@@ -312,7 +337,7 @@ public partial class MusicSyncPanel : UserControl
             if (!token.IsCancellationRequested)
             {
                 Report("LIVE", "Preset changed. Music Sync is still running.");
-                await RefreshColorAsync(device, preset, token);
+                await RefreshMusicStateAsync(device, preset, token);
             }
         }
         catch (Exception ex)
@@ -329,17 +354,21 @@ public partial class MusicSyncPanel : UserControl
         }
     }
 
-    private async Task RefreshColorAsync(WledDevice device, int preset, CancellationToken token)
+    private async Task RefreshMusicStateAsync(WledDevice device, int preset, CancellationToken token)
     {
         try
         {
-            var (segment, color) = await device.ReadMusicColorAsync(token, preset);
-            _colorSegment = segment;
-            if (_pendingColor is null && color is { } current) ColorWheel.SetColor(current);
+            var state = await device.ReadMusicStateAsync(preset, token);
+            _colorSegment = state.MainSegment;
+            if (_pendingColor is null && state.PrimaryColor is { } current) ColorWheel.SetColor(current);
+            ShowEffectState(state);
         }
         catch (Exception ex)
         {
-            _log.Debug(ex, "Could not read the active WLED color");
+            _log.Debug(ex, "Could not read the active WLED effect");
+            _liveEffectState = null;
+            EffectSegmentBox.ItemsSource = null;
+            BuildEffectControls();
         }
     }
     private async void LoadPresets_Click(object sender, RoutedEventArgs e) => await LoadPresetsAsync();
@@ -360,13 +389,10 @@ public partial class MusicSyncPanel : UserControl
             using var device = await WledDevice.ConnectAsync(address, request.Token, "MusicSync");
             var savedPresets = await device.ReadPresetsAsync(request.Token);
             request.Token.ThrowIfCancellationRequested();
-            var presets = savedPresets.Where(preset => !preset.RequiresMatrix).ToArray();
             if (!string.IsNullOrWhiteSpace(device.Name) && !device.Name.Equals("WLED", StringComparison.OrdinalIgnoreCase))
                 _deviceName = device.Name;
-            PresetBox.ItemsSource = presets;
-            PresetBox.SelectedValue = _settings.Preset;
-            PresetCount.Text = presets.Length == 1 ? "1 preset loaded" : $"{presets.Length} presets loaded";
-            Report("OFF", presets.Length > 0 ? "Choose a preset that uses an Audio Reactive effect or palette."
+            int count = ShowPresets(savedPresets, _settings.Preset);
+            Report("OFF", count > 0 ? "Choose a preset that uses an Audio Reactive effect or palette."
                 : savedPresets.Length > 0 ? "The saved presets require a 2D matrix. Save an effect for a strip, then refresh presets."
                 : "Save an Audio Reactive preset on this WLED, then reload presets.");
         }
@@ -388,6 +414,15 @@ public partial class MusicSyncPanel : UserControl
                 RefreshControls();
             }
         }
+    }
+
+    private int ShowPresets(WledPreset[] savedPresets, int selected)
+    {
+        var presets = savedPresets.Where(preset => !preset.RequiresMatrix).ToArray();
+        PresetBox.ItemsSource = presets;
+        PresetBox.SelectedValue = selected;
+        PresetCount.Text = presets.Length == 1 ? "1 preset loaded" : $"{presets.Length} presets loaded";
+        return presets.Length;
     }
 
     private async void Start_Click(object sender, RoutedEventArgs e)
@@ -432,7 +467,7 @@ public partial class MusicSyncPanel : UserControl
             await device.BeginMusicAsync(settings.Preset, token);
             _appliedPreset = settings.Preset;
             _deviceName = device.Name;
-            await RefreshColorAsync(device, settings.Preset, token);
+            await RefreshMusicStateAsync(device, settings.Preset, token);
             await Task.Run(() => MusicSync.StreamAsync(device, settings, () =>
             {
                 Dispatcher.BeginInvoke(() =>
@@ -461,7 +496,13 @@ public partial class MusicSyncPanel : UserControl
             RefreshControls();
             _pendingPreset = null;
             _pendingColor = null;
+            _pendingEffects.Clear();
+            _pendingEffectCopy = null;
             if (_outputChanges is { } change) await change;
+            _liveEffectState = null;
+            _changingEffectPreset = _savingEffectCopy = false;
+            EffectCopyNamePanel.Visibility = Visibility.Collapsed;
+            EffectSegmentBox.ItemsSource = null;
             await RestoreAsync();
         }
     }
@@ -570,9 +611,10 @@ public partial class MusicSyncPanel : UserControl
         InputOptions.IsEnabled = editable;
         AudioOptions.IsEnabled = PlaybackOptions.IsEnabled = editable || playing;
         LoadButton.IsEnabled = editable && _presetLoad is null && _settings.Host.Length > 0;
-        PresetBox.IsEnabled = _presetLoad is null && (editable || playing);
+        PresetBox.IsEnabled = _presetLoad is null && (editable || (playing && !_savingEffectCopy));
         PresetInfoButton.IsEnabled = _presetLoad is null && PresetBox.SelectedItem is WledPreset;
-        ColorWheel.IsEnabled = playing;
+        ColorWheel.IsEnabled = playing && !_changingEffectPreset && !_savingEffectCopy;
+        RefreshEffectControls();
         StartButton.Content = _startingOrPlaying ? "Stop Music Sync" : restore ? "Retry restoration" : "Start Music Sync";
         StartButton.IsEnabled = !_closing && (Busy ? _startingOrPlaying && _cancellation?.IsCancellationRequested == false
             : restore || (_presetLoad is null && _settings.Host.Length > 0 && PresetBox.SelectedValue is int && PlaybackBox.SelectedValue is string));

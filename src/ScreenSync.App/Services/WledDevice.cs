@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text;
 using ScreenSync.Core;
 using Serilog;
 
@@ -37,6 +38,7 @@ public sealed class WledDevice : IWledOutput
     private readonly UdpClient _udp;
     private JsonObject? _saved;
     private bool _suppressRestoreNotification;
+    private WledEffectCatalog? _effects;
     private readonly byte[] _packet = new byte[10 + Ddp.LedsPerPacket * 3];
     private byte _sequence;
     private readonly ILogger _log;
@@ -88,24 +90,22 @@ public sealed class WledDevice : IWledOutput
         return PostStateAsync(_http, MusicPresetState(preset), token);
     }
 
-    internal async Task<(int Segment, Rgb? Color)> ReadMusicColorAsync(CancellationToken token, int? expectedPreset = null)
+    internal async Task<WledMusicState> ReadMusicStateAsync(int expectedPreset, CancellationToken token)
     {
-        var state = await _http.GetFromJsonAsync<JsonObject>("json/state", token);
+        var effects = await ReadEffectCatalogAsync(token);
+        var state = await ReadMusicStateJsonAsync(token);
         // WLED acknowledges a preset request before it applies the stored state.
-        for (int attempt = 0; attempt < 2 && expectedPreset is int preset && state?["ps"]?.GetValue<int>() != preset; attempt++)
+        for (int attempt = 0; attempt < 3 && state["ps"]?.GetValue<int>() != expectedPreset && state["pl"]?.GetValue<int>() is not >= 0; attempt++)
         {
             await Task.Delay(60, token);
-            state = await _http.GetFromJsonAsync<JsonObject>("json/state", token);
+            state = await ReadMusicStateJsonAsync(token);
         }
-        int id = state?["mainseg"]?.GetValue<int>() ?? 0;
-        var segment = (state?["seg"] as JsonArray)?.OfType<JsonObject>()
-            .FirstOrDefault(item => item["id"]?.GetValue<int>() == id);
-        var colors = segment?["col"] as JsonArray;
-        Rgb? color = colors is { Count: > 0 } && colors[0] is JsonArray { Count: >= 3 } rgb
-            ? new(rgb[0]!.GetValue<byte>(), rgb[1]!.GetValue<byte>(), rgb[2]!.GetValue<byte>())
-            : null;
-        return (id, color);
+        return WledEffectTuning.ReadState(state, effects);
     }
+
+    private async Task<JsonObject> ReadMusicStateJsonAsync(CancellationToken token) =>
+        await _http.GetFromJsonAsync<JsonObject>("json/state", token)
+        ?? throw new InvalidDataException("WLED returned no live effect settings.");
 
     internal Task ChangeMusicColorAsync(int segment, Rgb color, CancellationToken token)
     {
@@ -118,10 +118,42 @@ public sealed class WledDevice : IWledOutput
 
     private static object MusicPresetState(int preset) => new { ps = preset, on = true, tt = 0, udpn = new { nn = true } };
 
+    internal Task ChangeMusicEffectAsync(int segment, IReadOnlyDictionary<string, int> values, CancellationToken token)
+    {
+        if (_saved is null || !_suppressRestoreNotification)
+            throw new InvalidOperationException("Music Sync does not own this WLED controller.");
+        return PostStateAsync(_http, new { seg = WledEffectTuning.CreatePatch(segment, values), tt = 0, udpn = new { nn = true } }, token);
+    }
+
+    internal async Task<int> SaveMusicPresetCopyAsync(string name, CancellationToken token)
+    {
+        if (_saved is null || !_suppressRestoreNotification)
+            throw new InvalidOperationException("Music Sync does not own this WLED controller.");
+        name = name.Trim();
+        if (name.Length == 0 || Encoding.UTF8.GetByteCount(name) > 32)
+            throw new ArgumentException("Enter a preset name of up to 32 UTF-8 bytes.", nameof(name));
+        var presets = await ReadPresetFileAsync(token);
+        int slot = Enumerable.Range(1, 250).FirstOrDefault(id =>
+            !presets.ContainsKey(id.ToString()) || presets[id.ToString()] is JsonObject { Count: 0 });
+        if (slot == 0) throw new InvalidOperationException("No free WLED preset slots are available.");
+
+        await PostStateAsync(_http, new { psave = slot, n = name, ib = true, sb = true, udpn = new { nn = true } }, token);
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            await Task.Delay(120, token);
+            presets = await ReadPresetFileAsync(token);
+            if (presets[slot.ToString()] is JsonObject entry && entry["n"]?.GetValue<string>() == name) return slot;
+        }
+        throw new IOException("WLED acknowledged the request, but the new preset could not be verified. Refresh presets before retrying.");
+    }
+
+    private async Task<JsonObject> ReadPresetFileAsync(CancellationToken token) =>
+        await _http.GetFromJsonAsync<JsonObject>("presets.json", token)
+        ?? throw new InvalidDataException("WLED returned no presets.");
+
     internal async Task<WledPreset[]> ReadPresetsAsync(CancellationToken token)
     {
-        var presets = await _http.GetFromJsonAsync<JsonObject>("presets.json", token)
-            ?? throw new InvalidDataException("WLED returned no presets.");
+        var presets = await ReadPresetFileAsync(token);
         var result = new List<(int Id, string Name, int[] Effects)>();
         foreach (var (key, value) in presets)
         {
@@ -131,18 +163,22 @@ public sealed class WledDevice : IWledOutput
             result.Add((id, string.IsNullOrWhiteSpace(label) ? $"Preset {id}" : label, WledEffectGuide.PresetEffectIds(entry)));
         }
 
-        string[] names = [], metadata = [];
-        if (result.Any(preset => preset.Effects.Length > 0))
-        {
-            names = await ReadOptionalEffectDataAsync("json/eff", token);
-            metadata = await ReadOptionalEffectDataAsync("json/fxdata", token);
-        }
+        var effects = result.Any(preset => preset.Effects.Length > 0) ? await ReadEffectCatalogAsync(token) : new([], []);
         return result.OrderBy(preset => preset.Name, StringComparer.CurrentCultureIgnoreCase)
             .ThenBy(preset => preset.Id).Select(preset => new WledPreset(preset.Id, preset.Name)
         {
-            Effects = preset.Effects.Select(id => new WledPresetEffect(id, names.ElementAtOrDefault(id) ?? $"Effect {id}",
-                metadata.ElementAtOrDefault(id))).ToArray()
+            Effects = preset.Effects.Select(effects.Find).ToArray()
         }).ToArray();
+    }
+
+    private async Task<WledEffectCatalog> ReadEffectCatalogAsync(CancellationToken token)
+    {
+        if (_effects is { } cached) return cached;
+        var names = await ReadOptionalEffectDataAsync("json/eff", token);
+        var metadata = await ReadOptionalEffectDataAsync("json/fxdata", token);
+        var effects = new WledEffectCatalog(names, metadata);
+        if (names.Length > 0 && metadata.Length > 0) _effects = effects;
+        return effects;
     }
 
     private async Task<string[]> ReadOptionalEffectDataAsync(string route, CancellationToken token)

@@ -61,6 +61,8 @@ The analysis follows WLED App v8.1.0-beta.1, including its 16 GEQ bands, gain, s
 
 The preset popup uses the controller's effect names and metadata with the detailed descriptions in [the WLED effect guide](docs/wled-effect-research.md). Edit the Markdown table to update the bundled descriptions. Use the exact name reported by WLED and avoid pipe characters inside table cells.
 
+While Music Sync is running, **Live effect settings** shows the controls exposed by the active WLED effect. Freqmap, for example, exposes **Fade rate** and **Starting color**. For a preset with multiple active segments, select which segment to tune. **Reset effect settings** restores the loaded values for that segment. **Save as new preset** saves the current lighting to a free WLED slot.
+
 ## Logging
 
 Serilog sends structured logs to **https://logging.steinjonker.nl** when an ingestion API key is configured. Application/session identifiers, output state transitions, game/car selection, WLED connection/acquisition/restoration and exceptions are included. Repeated telemetry anomalies are aggregated: warnings are limited to one per ten seconds with counts/raw RPM ranges, followed by a recovery summary. Routine frames, screen pixels and LED arrays are not logged.

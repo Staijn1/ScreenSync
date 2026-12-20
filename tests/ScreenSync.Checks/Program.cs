@@ -407,11 +407,11 @@ using (var musicDevice = new WledDevice(new HttpClient(musicHandler) { BaseAddre
 using (var ambientDevice = new WledDevice(new HttpClient(ambientHandler) { BaseAddress = new Uri("http://192.0.2.2/") }, new UdpClient()))
 {
     var presets = await musicDevice.ReadPresetsAsync(CancellationToken.None);
-    Check(presets.Select(preset => (preset.Id, preset.Name)).SequenceEqual([(250, "Last preset"), (199, "Preset 199"), (12, "Spectrum")]) &&
+    Check(presets.Select(preset => (preset.Id, preset.Name)).SequenceEqual([(1, "Existing"), (250, "Last preset"), (199, "Preset 199"), (12, "Spectrum")]) &&
         musicHandler.Posts.Count == 0,
         "Music Sync sorts all saved presets by display name, including sparse and unnamed slots");
     var spectrumPreset = presets.Single(preset => preset.Id == 12);
-    Check(presets.Where(preset => !preset.RequiresMatrix).Select(preset => preset.Id).SequenceEqual([250, 199]) &&
+    Check(presets.Where(preset => !preset.RequiresMatrix).Select(preset => preset.Id).SequenceEqual([1, 250, 199]) &&
         !new WledPresetEffect(252, "Strip and matrix", "Speed;;;12f").RequiresMatrix,
         "Music Sync hides 2D-only presets, including mixed presets that contain a 2D-only effect, while keeping strip-compatible effects");
     Check(spectrumPreset.Effects.Select(effect => effect.Name).SequenceEqual(["GEQ", "Juggles"]) &&
@@ -437,11 +437,36 @@ using (var ambientDevice = new WledDevice(new HttpClient(ambientHandler) { BaseA
     Check(musicDevice.HasSavedState && musicHandler.Posts[^1]["seg"]!["col"]![0]![1]!.GetValue<int>() == 220 &&
         musicHandler.Posts[^1]["udpn"]!["nn"]!.GetValue<bool>(),
         "A live color write targets the primary color without broadcasting or replacing the saved state");
+    musicHandler.EffectState = """
+        {"ps":13,"mainseg":1,"pl":-1,"seg":[{"id":0,"stop":0,"fx":155},{"id":1,"start":0,"stop":60,"on":true,"fx":155,"sx":42,"ix":90,"col":[[10,20,30,0]]}]}
+        """;
+    var activeEffect = await musicDevice.ReadMusicStateAsync(13, CancellationToken.None);
+    var freqmap = activeEffect.Segments.Single();
+    Check(activeEffect.PrimaryColor == new Rgb(10, 20, 30) && activeEffect.MainSegment == 1 &&
+        WledEffectTuning.Controls(freqmap.Effect).Select(control => (control.Key, control.Label)).SequenceEqual([("sx", "Fade rate"), ("ix", "Starting color")]) &&
+        freqmap.Values["sx"] == 42, "Freqmap's live controls use the active segment values and slot labels reported by WLED");
+    var controls = WledEffectTuning.Controls(new(252, "Example", ",!,Detail,,Fine tuning,Reverse;;!;1f"));
+    Check(controls.Select(control => control.Key).SequenceEqual(["ix", "c1", "c3", "o1"]) &&
+        controls[0].Label == "Effect intensity" && controls[2].Maximum == 31 && controls[3].IsSwitch,
+        "Effect metadata preserves positional gaps and distinguishes slider ranges from switches");
+    await musicDevice.ChangeMusicEffectAsync(freqmap.Id, new Dictionary<string, int> { ["sx"] = 128, ["o1"] = 1 }, CancellationToken.None);
+    var tune = musicHandler.Posts[^1];
+    Check(tune["seg"]!["id"]!.GetValue<int>() == 1 && tune["seg"]!["sx"]!.GetValue<int>() == 128 &&
+        tune["seg"]!["o1"]!.GetValue<bool>() && tune["seg"]!["fx"] is null && tune["ps"] is null &&
+        tune["udpn"]!["nn"]!.GetValue<bool>(), "Live tuning patches only the requested segment controls");
+    await musicDevice.ChangeMusicEffectAsync(freqmap.Id, freqmap.Values, CancellationToken.None);
+    Check(musicHandler.Posts[^1]["seg"]!["sx"]!.GetValue<int>() == 42, "Reset can reapply the loaded preset values without reloading the effect");
+    int savedCopy = await musicDevice.SaveMusicPresetCopyAsync("Freqmap tuned", CancellationToken.None);
+    int copiedSlot = musicHandler.Posts[^1]["psave"]!.GetValue<int>();
+    var updatedPresets = await musicDevice.ReadPresetsAsync(CancellationToken.None);
+    Check(savedCopy == 2 && copiedSlot == 2 && updatedPresets.Any(preset => preset is { Id: 2, Name: "Freqmap tuned" }) &&
+        updatedPresets.Any(preset => preset is { Id: 1, Name: "Existing" }) && musicDevice.HasSavedState,
+        "Saving a tuned copy uses a free slot, verifies readback, and retains the original restoration snapshot");
     musicHandler.ExtraSegment = true;
     await musicDevice.RestoreAsync();
     await ambientDevice.RestoreAsync();
     var musicRestored = musicHandler.Posts[^1];
-    Check(musicRestored["seg"]![0]!["fx"]!.GetValue<int>() == 9 && musicRestored["ps"] is null &&
+    Check(musicRestored["seg"]![0]!["fx"]!.GetValue<int>() == 9 && musicRestored["seg"]![0]!["sx"]!.GetValue<int>() == 17 && musicRestored["ps"] is null &&
         musicRestored["seg"]![1]!["id"]!.GetValue<int>() == 1 && musicRestored["seg"]![1]!["stop"]!.GetValue<int>() == 0 &&
         musicRestored["udpn"]!["nn"]!.GetValue<bool>(), "Music Sync restores captured segments and removes preset-added segments without notifying the other strip");
 }
@@ -796,6 +821,10 @@ sealed class FakeWled : HttpMessageHandler
     public bool FailNextRestore { get; set; }
     public bool Live { get; set; }
     public bool ExtraSegment { get; set; }
+    public string? EffectState { get; set; }
+    private readonly JsonObject _presets = JsonNode.Parse(
+        """{"0":{},"1":{"n":"Existing"},"250":{"n":"Last preset","seg":{"fx":130}},"12":{"n":"Spectrum","seg":[{"fx":139},{"fx":130},{"fx":159,"on":false},{"fx":160,"stop":0}]},"195":{},"199":{"seg":{"fx":159}}}"""
+    )!.AsObject();
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         if (request.Method == HttpMethod.Get)
@@ -803,11 +832,12 @@ sealed class FakeWled : HttpMessageHandler
             string json = request.RequestUri!.AbsolutePath switch
             {
                 "/json/info" => $"{{\"live\":{Live.ToString().ToLowerInvariant()}}}",
-                "/presets.json" => """{"0":{},"250":{"n":"Last preset","seg":{"fx":130}},"12":{"n":"Spectrum","seg":[{"fx":139},{"fx":130},{"fx":159,"on":false},{"fx":160,"stop":0}]},"195":{},"199":{"seg":{"fx":159}}}""",
-                "/json/eff" => EffectList("Juggles", "GEQ", "DJ Light"),
-                "/json/fxdata" => EffectList("!,# of balls;!,!;!;01v", "Fade speed,Ripple decay;!;!;2f", "Speed;;;01f"),
+                "/presets.json" => _presets.ToJsonString(),
+                "/json/eff" => EffectList("Juggles", "GEQ", "DJ Light", "Freqmap"),
+                "/json/fxdata" => EffectList("!,# of balls;!,!;!;01v", "Fade speed,Ripple decay;!;!;2f", "Speed;;;01f", "Fade rate,Starting color;;;1f"),
                 "/json/state" when ExtraSegment => """{"on":true,"seg":[{"id":0,"fx":139},{"id":1,"fx":140}]}""",
-                _ => """{"on":false,"bri":77,"transition":7,"lor":2,"ps":3,"seg":[{"id":0,"fx":9}]}"""
+                "/json/state" when EffectState is { } effect => effect,
+                _ => """{"on":false,"bri":77,"transition":7,"lor":2,"ps":3,"seg":[{"id":0,"fx":9,"sx":17}]}"""
             };
             return new(HttpStatusCode.OK) { Content = new StringContent(json) };
         }
@@ -815,16 +845,20 @@ sealed class FakeWled : HttpMessageHandler
         // reading/buffering JsonContent here would hide the production failure.
         if (request.Content?.Headers.ContentLength is null)
             return new(HttpStatusCode.BadRequest);
-        Posts.Add(JsonNode.Parse(await request.Content.ReadAsStringAsync(token))!.AsObject());
+        var posted = JsonNode.Parse(await request.Content.ReadAsStringAsync(token))!.AsObject();
+        Posts.Add(posted);
+        if (posted["psave"]?.GetValue<int>() is int slot)
+            _presets[slot.ToString()] = new JsonObject { ["n"] = posted["n"]?.GetValue<string>(), ["seg"] = new JsonObject { ["fx"] = 155 } };
         if (FailNextRestore) { FailNextRestore = false; return new(HttpStatusCode.ServiceUnavailable); }
         return new(HttpStatusCode.OK) { Content = new StringContent("{\"success\":true}") };
     }
 
-    private static string EffectList(string juggles, string geq, string djLight)
+    private static string EffectList(string juggles, string geq, string djLight, string freqmap)
     {
         var effects = new string?[160];
         effects[130] = juggles;
         effects[139] = geq;
+        effects[155] = freqmap;
         effects[159] = djLight;
         return System.Text.Json.JsonSerializer.Serialize(effects);
     }

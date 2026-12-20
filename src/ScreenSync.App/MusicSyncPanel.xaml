@@ -79,6 +79,27 @@
        </Border>
       </Popup>
       <TextBlock x:Name="PresetCount" Style="{StaticResource MutedText}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+      <Expander x:Name="LiveEffectSettings" Header="Live effect settings" IsExpanded="True"
+       Foreground="{StaticResource Muted}" Margin="0,14,0,0" Visibility="Collapsed">
+       <StackPanel Margin="0,8,0,0">
+        <ComboBox x:Name="EffectSegmentBox" AutomationProperties.Name="Active WLED segment"
+         Margin="0,0,0,10" SelectionChanged="EffectSegment_Changed" Visibility="Collapsed"/>
+        <TextBlock x:Name="LiveEffectMessage" Style="{StaticResource MutedText}" TextWrapping="Wrap"/>
+        <StackPanel x:Name="EffectControls"/>
+        <WrapPanel Margin="0,8,0,0">
+         <Button x:Name="ResetEffectButton" Content="Reset effect settings" Click="ResetEffect_Click" Margin="0,0,8,6" Padding="10,6"/>
+         <Button x:Name="SaveEffectCopyButton" Content="Save as new preset" Click="ShowEffectCopy_Click" Margin="0,0,0,6" Padding="10,6"/>
+        </WrapPanel>
+        <StackPanel x:Name="EffectCopyNamePanel" Visibility="Collapsed" Margin="0,6,0,0">
+         <TextBlock Text="New preset name" Foreground="#EDF0F3" Margin="0,0,0,6"/>
+         <TextBox x:Name="EffectCopyName" MaxLength="32" AutomationProperties.Name="New preset name" KeyDown="EffectCopyName_KeyDown"/>
+         <WrapPanel Margin="0,8,0,0">
+          <Button Content="Save preset" Click="SaveEffectCopy_Click" Padding="10,6" Margin="0,0,8,0"/>
+          <Button Content="Cancel" Click="CancelEffectCopy_Click" Padding="10,6"/>
+         </WrapPanel>
+        </StackPanel>
+       </StackPanel>
+      </Expander>
       <StackPanel x:Name="AudioOptions">
       <TextBlock Text="WLED Audio Sync port" Margin="0,16,0,8"/>
       <TextBox x:Name="PortBox" MaxLength="5" Width="110" HorizontalAlignment="Left" LostFocus="Port_LostFocus" KeyDown="Port_KeyDown"/>
