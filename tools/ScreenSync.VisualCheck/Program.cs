@@ -119,6 +119,23 @@ internal static class Program
         {
             ((Button)window.FindName("GameIntegrationNav")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         }
+        if (args.Contains("--music-sync"))
+        {
+            ((Button)window.FindName("MusicSyncNav")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var workspace = (MusicSyncWorkspace)window.FindName("MusicSyncPage");
+            var tabs = (TabControl)workspace.FindName("Outputs");
+            var music = (MusicSyncPanel)((TabItem)tabs.SelectedItem).Content;
+            var presets = (ComboBox)music.FindName("PresetBox");
+            presets.ApplyTemplate();
+            if (workspace.Visibility != Visibility.Visible ||
+                music.FindName("DeviceBox") is not ComboBox ||
+                music.FindName("Spectrum") is not AudioSpectrum ||
+                music.FindName("ColorWheel") is not MusicColorWheel ||
+                music.FindName("PresetInfoButton") is not Button ||
+                presets.Template.FindName("DropDownScrollViewer", presets) is not ScrollViewer ||
+                ((Button)music.FindName("StartButton")).IsEnabled)
+                throw new Exception("Music Sync should show discovery, scrollable presets, spectrum, and color controls.");
+        }
         var content = (FrameworkElement)window.Content;
         System.Windows.Documents.TextElement.SetForeground(content, window.Foreground);
         window.Content = null; // Render a standalone visual; a hidden Window suppresses descendant rendering.
@@ -134,7 +151,7 @@ internal static class Program
         var target = new RenderTargetBitmap(1320, 900, 96, 96, PixelFormats.Pbgra32);
         target.Render(content);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(target));
-        string path = args.FirstOrDefault(a => !a.StartsWith("--")) ?? (args.Contains("--game-integration-details") ? "artifacts/game-integration-details-check.png" : args.Contains("--game-integration") ? "artifacts/game-integration-check.png" : "artifacts/gui-check.png");
+        string path = args.FirstOrDefault(a => !a.StartsWith("--")) ?? (args.Contains("--music-sync") ? "artifacts/music-sync-check.png" : args.Contains("--game-integration-details") ? "artifacts/game-integration-details-check.png" : args.Contains("--game-integration") ? "artifacts/game-integration-check.png" : "artifacts/gui-check.png");
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
         using var file = File.Create(path); encoder.Save(file);
         Console.WriteLine($"WPF XAML loaded and rendered: {Path.GetFullPath(path)}");

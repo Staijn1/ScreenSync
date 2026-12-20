@@ -1,0 +1,32 @@
+<UserControl x:Class="ScreenSync.App.MusicSyncWorkspace"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+ <DockPanel>
+  <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,32,8">
+   <Button x:Name="RemoveButton" Content="Remove output" Click="Remove_Click" Margin="0,0,8,0"/>
+   <Button x:Name="AddButton" Content="Add output" Click="Add_Click"/>
+  </StackPanel>
+  <TabControl x:Name="Outputs" Margin="0" Padding="0" Background="Transparent" BorderThickness="0" SelectionChanged="Output_Changed">
+   <TabControl.ItemContainerStyle>
+    <Style TargetType="TabItem">
+     <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+     <Setter Property="Template">
+      <Setter.Value>
+       <ControlTemplate TargetType="TabItem">
+        <Border x:Name="TabSurface" Padding="14,8" Margin="0,0,4,0" Background="#171B1F" CornerRadius="5">
+         <ContentPresenter ContentSource="Header"/>
+        </Border>
+        <ControlTemplate.Triggers>
+         <Trigger Property="IsSelected" Value="True">
+          <Setter TargetName="TabSurface" Property="Background" Value="#2C3339"/>
+          <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+         </Trigger>
+        </ControlTemplate.Triggers>
+       </ControlTemplate>
+      </Setter.Value>
+     </Setter>
+    </Style>
+   </TabControl.ItemContainerStyle>
+  </TabControl>
+ </DockPanel>
+</UserControl>

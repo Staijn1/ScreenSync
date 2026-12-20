@@ -1,0 +1,119 @@
+<UserControl x:Class="ScreenSync.App.MusicSyncPanel"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:local="clr-namespace:ScreenSync.App"
+ Foreground="#EDF0F3">
+ <ScrollViewer VerticalScrollBarVisibility="Auto">
+  <StackPanel Margin="32,32,32,20">
+   <TextBlock Text="Music Sync" FontSize="32" FontWeight="SemiBold"/>
+   <TextBlock Text="Use Windows playback audio with a WLED sound-reactive preset." Style="{StaticResource MutedText}" Margin="0,6,0,24" TextWrapping="Wrap"/>
+   <Grid>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="2*"/></Grid.ColumnDefinitions>
+   <Border Background="#171B1F" CornerRadius="10" Padding="22" VerticalAlignment="Top">
+    <StackPanel>
+     <StackPanel x:Name="Options">
+      <StackPanel x:Name="InputOptions">
+      <TextBlock Text="WLED device" Margin="0,0,0,8"/>
+      <DockPanel>
+       <Button DockPanel.Dock="Right" Content="Find devices" Margin="8,0,0,0" Click="FindDevices_Click"/>
+       <ComboBox x:Name="DeviceBox" SelectionChanged="Device_Changed" AutomationProperties.Name="Discovered WLED devices"/>
+      </DockPanel>
+      <TextBlock x:Name="DiscoveryText" Style="{StaticResource MutedText}" Margin="0,6,0,8" TextWrapping="Wrap"/>
+      <Expander Header="Enter a WLED address" Foreground="{StaticResource Muted}">
+       <DockPanel Margin="0,8,0,0">
+        <Button DockPanel.Dock="Right" Content="Use address" Margin="8,0,0,0" Click="UseAddress_Click"/>
+        <TextBox x:Name="AddressBox" ToolTip="Hostname or IPv4 address, without http://" AutomationProperties.Name="WLED address"/>
+       </DockPanel>
+      </Expander>
+      </StackPanel>
+      <StackPanel x:Name="PlaybackOptions">
+      <TextBlock Text="Windows playback output" Margin="0,16,0,8"/>
+      <DockPanel>
+       <Button DockPanel.Dock="Right" Content="Refresh outputs" Margin="8,0,0,0" Click="RefreshOutputs_Click"/>
+       <ComboBox x:Name="PlaybackBox" DisplayMemberPath="Name" SelectedValuePath="Id" SelectionChanged="Playback_Changed"/>
+      </DockPanel>
+      </StackPanel>
+      <TextBlock Text="WLED sound-reactive preset" Margin="0,16,0,8"/>
+      <DockPanel>
+       <Button x:Name="LoadButton" DockPanel.Dock="Right" Content="Refresh presets" Margin="8,0,0,0" Click="LoadPresets_Click"/>
+       <Button x:Name="PresetInfoButton" DockPanel.Dock="Right" Content="ⓘ" Margin="8,0,0,0" Padding="10,4"
+        AutomationProperties.Name="About this WLED preset" ToolTip="See what this preset shows and which parts of the sound it uses" Click="PresetInfo_Click"/>
+       <ComboBox x:Name="PresetBox" DisplayMemberPath="Name" SelectedValuePath="Id" MaxDropDownHeight="360" SelectionChanged="Preset_Changed"/>
+      </DockPanel>
+      <Popup x:Name="PresetInfoPopup" PlacementTarget="{Binding ElementName=PresetInfoButton}" Placement="Bottom"
+       StaysOpen="False" AllowsTransparency="True">
+       <Border Width="388" Background="#171B1F" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="10"
+        Padding="16" PreviewKeyDown="PresetInfo_KeyDown">
+        <DockPanel>
+         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+          <Button x:Name="ClosePresetInfo" DockPanel.Dock="Right" Content="Close" Padding="10,4" Click="ClosePresetInfo_Click"/>
+          <TextBlock x:Name="PresetInfoTitle" Foreground="#EDF0F3" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap"/>
+         </DockPanel>
+         <ScrollViewer MaxHeight="358" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <ItemsControl x:Name="PresetInfoEffects">
+           <ItemsControl.ItemTemplate>
+            <DataTemplate>
+             <StackPanel Margin="0,0,8,14">
+              <TextBlock Text="{Binding Name}" Foreground="{StaticResource Accent}" FontWeight="SemiBold" TextWrapping="Wrap">
+               <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                 <Style.Triggers>
+                  <DataTrigger Binding="{Binding Name}" Value=""><Setter Property="Visibility" Value="Collapsed"/></DataTrigger>
+                 </Style.Triggers>
+                </Style>
+               </TextBlock.Style>
+              </TextBlock>
+              <TextBlock Text="{Binding Audio}" Foreground="#EDF0F3" FontWeight="SemiBold" Margin="0,5,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding Description}" Foreground="#EDF0F3" Margin="0,5,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding Layout}" Style="{StaticResource MutedText}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding Controls}" Style="{StaticResource MutedText}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+              <TextBlock Margin="0,5,0,0">
+               <Hyperlink NavigateUri="{Binding Source}" RequestNavigate="PresetSource_Click" Foreground="{StaticResource Accent}">WLED source</Hyperlink>
+              </TextBlock>
+             </StackPanel>
+            </DataTemplate>
+           </ItemsControl.ItemTemplate>
+          </ItemsControl>
+         </ScrollViewer>
+        </DockPanel>
+       </Border>
+      </Popup>
+      <TextBlock x:Name="PresetCount" Style="{StaticResource MutedText}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+      <StackPanel x:Name="AudioOptions">
+      <TextBlock Text="WLED Audio Sync port" Margin="0,16,0,8"/>
+      <TextBox x:Name="PortBox" MaxLength="5" Width="110" HorizontalAlignment="Left" LostFocus="Port_LostFocus" KeyDown="Port_KeyDown"/>
+      <TextBlock Text="Enable Audio Reactive in Receive mode on the selected WLED and enter its UDP port." Style="{StaticResource MutedText}" Margin="0,8,0,12" TextWrapping="Wrap"/>
+      <Expander Header="Audio analysis settings" Foreground="{StaticResource Muted}" Margin="0,0,0,16">
+       <StackPanel Margin="0,8,0,0">
+        <TextBlock Text="Gain mode" Margin="0,0,0,6"/>
+        <ComboBox x:Name="GainModeBox" SelectionChanged="Tuning_Changed"/>
+        <UniformGrid Columns="2" Margin="0,8,0,0">
+         <StackPanel Margin="0,0,8,0"><TextBlock Text="Manual gain (0–30)" Margin="0,0,0,6"/><TextBox x:Name="GainBox" TextChanged="Tuning_Changed"/></StackPanel>
+         <StackPanel><TextBlock Text="Squelch (0–100)" Margin="0,0,0,6"/><TextBox x:Name="SquelchBox" TextChanged="Tuning_Changed"/></StackPanel>
+        </UniformGrid>
+       </StackPanel>
+      </Expander>
+      </StackPanel>
+     </StackPanel>
+     <Button x:Name="StartButton" Content="Start Music Sync" Style="{StaticResource Primary}" HorizontalAlignment="Left" Click="Start_Click"/>
+     <TextBlock x:Name="StatusText" Style="{StaticResource MutedText}" Margin="0,12,0,0" TextWrapping="Wrap"/>
+    </StackPanel>
+   </Border>
+   <Border Grid.Column="2" Background="#171B1F" CornerRadius="10" Padding="22" VerticalAlignment="Top">
+    <StackPanel>
+     <TextBlock Text="Audio spectrum" FontSize="16" FontWeight="SemiBold"/>
+     <local:AudioSpectrum x:Name="Spectrum" Height="150" Margin="0,12,0,8" AutomationProperties.Name="16-band playback spectrum"/>
+     <DockPanel>
+      <TextBlock DockPanel.Dock="Right" Text="Treble" Style="{StaticResource MutedText}"/>
+      <TextBlock Text="Bass" Style="{StaticResource MutedText}"/>
+     </DockPanel>
+     <TextBlock Text="Primary color" FontWeight="SemiBold" Margin="0,20,0,4"/>
+     <TextBlock Text="Applies to effects that use the primary color." Style="{StaticResource MutedText}" TextWrapping="Wrap"/>
+     <local:MusicColorWheel x:Name="ColorWheel" Height="155" Width="155" Margin="0,10,0,0" HorizontalAlignment="Left"
+      AutomationProperties.Name="WLED primary color wheel" ToolTip="Drag to choose a color. Arrow keys adjust hue and saturation."/>
+    </StackPanel>
+   </Border>
+   </Grid>
+  </StackPanel>
+ </ScrollViewer>
+</UserControl>

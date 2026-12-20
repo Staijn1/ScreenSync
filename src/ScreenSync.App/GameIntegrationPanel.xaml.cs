@@ -17,6 +17,10 @@ public partial class GameIntegrationPanel : UserControl
     private TelemetryFrame? _frame;
     private string _profileKey = "", _state = "OFF";
     private GameIntegrationReport? _report;
+    private CancellationTokenSource? _discovery;
+    private bool _searched, _selectingGameDevice;
+    private bool TargetLocked => _controller?.Busy == true ||
+        _report is { Enabled: true } or { Testing: true } or { RestorePending: true } or { State: "LIVE" };
     public event Action<string>? StateChanged;
     public string DeviceSummary => _report?.Device ?? "WLED · disconnected";
     public GameIntegrationPanel()
@@ -36,8 +40,72 @@ public partial class GameIntegrationPanel : UserControl
         ProfileControls.IsEnabled = false;
     }
     public void StartMonitoring() => _controller?.StartMonitoring();
-    public async Task<bool> ShutdownAsync() => _controller is null || await _controller.ShutdownAsync();
-    public void Dispose() => _controller?.Dispose();
+    public async Task<bool> ShutdownAsync()
+    {
+        _discovery?.Cancel();
+        return _controller is null || await _controller.ShutdownAsync();
+    }
+
+    public void Dispose()
+    {
+        _discovery?.Cancel();
+        _controller?.Dispose();
+    }
+
+    internal async void ShowPage()
+    {
+        if (!_searched) await FindGameDevicesAsync();
+    }
+
+    private async void FindGameDevices_Click(object sender, RoutedEventArgs e) => await FindGameDevicesAsync();
+
+    private async Task FindGameDevicesAsync()
+    {
+        if (!_ready || _discovery is not null) return;
+        using var discovery = new CancellationTokenSource();
+        _discovery = discovery;
+        _searched = true;
+        RefreshDevicePicker();
+        GameDiscoveryText.Text = "Looking for WLED devices…";
+        try
+        {
+            var targets = await WledDiscovery.FindAsync(discovery.Token);
+            discovery.Token.ThrowIfCancellationRequested();
+            _selectingGameDevice = true;
+            GameDeviceBox.ItemsSource = targets;
+            GameDeviceBox.SelectedItem = targets.FirstOrDefault(target => target.Matches(_settings.Host));
+            GameDiscoveryText.Text = targets.Length == 0 ? "No WLED devices responded. Enter an address or search again."
+                : targets.Length == 1 ? "Found 1 WLED device." : $"Found {targets.Length} WLED devices.";
+        }
+        catch (OperationCanceledException) when (discovery.IsCancellationRequested)
+        {
+            _searched = false;
+            GameDiscoveryText.Text = "";
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.ForContext<GameIntegrationPanel>().Warning(ex, "WLED discovery failed");
+            GameDiscoveryText.Text = "Could not discover WLED devices. Enter an address or try again.";
+        }
+        finally
+        {
+            _selectingGameDevice = false;
+            _discovery = null;
+            RefreshDevicePicker();
+        }
+    }
+
+    private void GameDevice_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_ready || _selectingGameDevice || TargetLocked || GameDeviceBox.SelectedItem is not WledTarget target) return;
+        GameIntegrationHostBox.Text = target.Address;
+    }
+
+    private void RefreshDevicePicker()
+    {
+        GameDeviceBox.IsEnabled = !TargetLocked && _discovery is null && GameDeviceBox.HasItems;
+        FindGameDevicesButton.IsEnabled = _discovery is null;
+    }
 
     private void Settings_Changed(object sender, RoutedEventArgs e)
     {
@@ -60,6 +128,9 @@ public partial class GameIntegrationPanel : UserControl
         if (!_ready) return;
         _settings = _settings with { Host = GameIntegrationHostBox.Text.Trim() };
         _controller?.Update(_settings); _controller?.AddressChanged(); _save?.Invoke(_settings);
+        _selectingGameDevice = true;
+        GameDeviceBox.SelectedItem = (GameDeviceBox.ItemsSource as WledTarget[])?.FirstOrDefault(target => target.Matches(_settings.Host));
+        _selectingGameDevice = false;
     }
     private async void Connect_Click(object sender, RoutedEventArgs e) { if (_controller is not null) await _controller.ConnectAsync(); }
     private async void Start_Click(object sender, RoutedEventArgs e)
@@ -100,6 +171,7 @@ public partial class GameIntegrationPanel : UserControl
         GameIntegrationDeviceText.Text = report.Device;
         bool locked = report.Enabled || report.Testing || report.Busy || report.RestorePending || report.State == "LIVE";
         GameIntegrationHostBox.IsEnabled = GameIntegrationConnectButton.IsEnabled = !locked;
+        RefreshDevicePicker();
         GameBox.IsEnabled = !report.Testing && !report.RestorePending;
         TestButton.IsEnabled = !locked && !string.IsNullOrWhiteSpace(_settings.Host);
         StopTestButton.IsEnabled = report.Testing;

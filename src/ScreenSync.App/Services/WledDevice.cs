@@ -1,4 +1,5 @@
 using System.Net;
+using System.IO;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Net.Sockets;
@@ -8,6 +9,13 @@ using ScreenSync.Core;
 using Serilog;
 
 namespace ScreenSync.App.Services;
+
+internal sealed record WledPreset(int Id, string Name)
+{
+    internal WledPresetEffect[] Effects { get; init; } = [];
+    internal bool RequiresMatrix => Effects.Any(effect => effect.RequiresMatrix);
+    public override string ToString() => Name;
+}
 
 public interface IWledOutput : IDisposable
 {
@@ -28,11 +36,13 @@ public sealed class WledDevice : IWledOutput
     private readonly HttpClient _http;
     private readonly UdpClient _udp;
     private JsonObject? _saved;
+    private bool _suppressRestoreNotification;
     private readonly byte[] _packet = new byte[10 + Ddp.LedsPerPacket * 3];
     private byte _sequence;
     private readonly ILogger _log;
     public int LedCount { get; private set; }
     public string Name { get; private set; } = "WLED";
+    internal IPAddress Address => IPAddress.Parse(DeviceKey);
 
     private WledDevice(IPAddress address, string output)
     {
@@ -65,19 +75,104 @@ public sealed class WledDevice : IWledOutput
         catch { device.Dispose(); throw; }
     }
 
-    public async Task BeginAsync(CancellationToken token)
+    public Task BeginAsync(CancellationToken token) =>
+        AcquireAsync(new { on = true, bri = 255, tt = 0, lor = 0 }, token);
+
+    internal Task BeginMusicAsync(int preset, CancellationToken token) =>
+        AcquireAsync(MusicPresetState(preset), token, suppressRestoreNotification: true);
+
+    internal Task ChangeMusicPresetAsync(int preset, CancellationToken token)
     {
-        if (!Owners.TryAdd(DeviceKey, this)) throw new InvalidOperationException("This WLED controller is already in use. Ambient Lighting and Game Integration need separate controllers.");
+        if (_saved is null || !_suppressRestoreNotification)
+            throw new InvalidOperationException("Music Sync does not own this WLED controller.");
+        return PostStateAsync(_http, MusicPresetState(preset), token);
+    }
+
+    internal async Task<(int Segment, Rgb? Color)> ReadMusicColorAsync(CancellationToken token, int? expectedPreset = null)
+    {
+        var state = await _http.GetFromJsonAsync<JsonObject>("json/state", token);
+        // WLED acknowledges a preset request before it applies the stored state.
+        for (int attempt = 0; attempt < 2 && expectedPreset is int preset && state?["ps"]?.GetValue<int>() != preset; attempt++)
+        {
+            await Task.Delay(60, token);
+            state = await _http.GetFromJsonAsync<JsonObject>("json/state", token);
+        }
+        int id = state?["mainseg"]?.GetValue<int>() ?? 0;
+        var segment = (state?["seg"] as JsonArray)?.OfType<JsonObject>()
+            .FirstOrDefault(item => item["id"]?.GetValue<int>() == id);
+        var colors = segment?["col"] as JsonArray;
+        Rgb? color = colors is { Count: > 0 } && colors[0] is JsonArray { Count: >= 3 } rgb
+            ? new(rgb[0]!.GetValue<byte>(), rgb[1]!.GetValue<byte>(), rgb[2]!.GetValue<byte>())
+            : null;
+        return (id, color);
+    }
+
+    internal Task ChangeMusicColorAsync(int segment, Rgb color, CancellationToken token)
+    {
+        if (_saved is null || !_suppressRestoreNotification)
+            throw new InvalidOperationException("Music Sync does not own this WLED controller.");
+        // Use integer arrays because JSON serializes byte arrays as base64.
+        return PostStateAsync(_http, new { seg = new { id = segment, col = new[] { new int[] { color.R, color.G, color.B } } },
+            tt = 0, udpn = new { nn = true } }, token);
+    }
+
+    private static object MusicPresetState(int preset) => new { ps = preset, on = true, tt = 0, udpn = new { nn = true } };
+
+    internal async Task<WledPreset[]> ReadPresetsAsync(CancellationToken token)
+    {
+        var presets = await _http.GetFromJsonAsync<JsonObject>("presets.json", token)
+            ?? throw new InvalidDataException("WLED returned no presets.");
+        var result = new List<(int Id, string Name, int[] Effects)>();
+        foreach (var (key, value) in presets)
+        {
+            if (!int.TryParse(key, out int id) || id is < 1 or > 250 || value is not JsonObject { Count: > 0 } entry)
+                continue;
+            string? label = entry["n"] is JsonValue name && name.TryGetValue<string>(out var savedName) ? savedName : null;
+            result.Add((id, string.IsNullOrWhiteSpace(label) ? $"Preset {id}" : label, WledEffectGuide.PresetEffectIds(entry)));
+        }
+
+        string[] names = [], metadata = [];
+        if (result.Any(preset => preset.Effects.Length > 0))
+        {
+            names = await ReadOptionalEffectDataAsync("json/eff", token);
+            metadata = await ReadOptionalEffectDataAsync("json/fxdata", token);
+        }
+        return result.OrderBy(preset => preset.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(preset => preset.Id).Select(preset => new WledPreset(preset.Id, preset.Name)
+        {
+            Effects = preset.Effects.Select(id => new WledPresetEffect(id, names.ElementAtOrDefault(id) ?? $"Effect {id}",
+                metadata.ElementAtOrDefault(id))).ToArray()
+        }).ToArray();
+    }
+
+    private async Task<string[]> ReadOptionalEffectDataAsync(string route, CancellationToken token)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(2));
+        try { return await _http.GetFromJsonAsync<string[]>(route, timeout.Token) ?? []; }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or JsonException or IOException or OperationCanceledException or NotSupportedException)
+        {
+            _log.Debug(ex, "WLED effect metadata unavailable at {Route}", route);
+            return [];
+        }
+    }
+
+    private async Task AcquireAsync(object state, CancellationToken token, bool suppressRestoreNotification = false)
+    {
+        if (!Owners.TryAdd(DeviceKey, this))
+            throw new InvalidOperationException("This WLED controller is already in use. Stop the active mode on this strip first.");
         try
         {
-        var snapshot = await _http.GetFromJsonAsync<JsonObject>("json/state", token)
-            ?? throw new InvalidOperationException("Could not save the current WLED state.");
-        // Refuse to displace another realtime sender: its stream cannot be restored from JSON.
-        var info = await _http.GetFromJsonAsync<JsonObject>("json/info", token);
-        if (info?["live"]?.GetValue<bool>() == true) throw new InvalidOperationException("WLED is already receiving realtime data. Stop the other sender first.");
-        _saved = snapshot;
-        await PostStateAsync(_http, new { on = true, bri = 255, tt = 0, lor = 0 }, token);
-        _log.Information("WLED control acquired: {DeviceName}; {LedCount} LEDs", Name, LedCount);
+            var snapshot = await _http.GetFromJsonAsync<JsonObject>("json/state", token)
+                ?? throw new InvalidOperationException("Could not save the current WLED state.");
+            // Refuse to displace another realtime sender: its stream cannot be restored from JSON.
+            var info = await _http.GetFromJsonAsync<JsonObject>("json/info", token);
+            if (info?["live"]?.GetValue<bool>() == true) throw new InvalidOperationException("WLED is already receiving realtime data. Stop the other sender first.");
+            _saved = snapshot;
+            _suppressRestoreNotification = suppressRestoreNotification;
+            await PostStateAsync(_http, state, token);
+            _log.Information("WLED control acquired: {DeviceName}; {LedCount} LEDs", Name, LedCount);
         }
         catch
         {
@@ -104,6 +199,24 @@ public sealed class WledDevice : IWledOutput
         restore.Remove("ps"); // Restore actual segment values, not a potentially changed preset.
         restore["live"] = false;
         restore["tt"] = 0; // Immediate restore without changing the saved transition setting.
+        if (_suppressRestoreNotification)
+        {
+            if (restore["udpn"] is not JsonObject notification) restore["udpn"] = notification = new();
+            notification["nn"] = true;
+            // WLED only updates segment IDs named in a state request. Remove any the preset added.
+            if (restore["seg"] is JsonArray savedSegments)
+            {
+                var current = await _http.GetFromJsonAsync<JsonObject>("json/state");
+                if (current?["seg"] is not JsonArray currentSegments)
+                    throw new InvalidDataException("WLED returned no segment state for restoration.");
+                var savedIds = savedSegments.OfType<JsonObject>().Select(segment => segment["id"]?.GetValue<int>()).ToHashSet();
+                foreach (var segment in currentSegments.OfType<JsonObject>())
+                {
+                    if (segment["id"]?.GetValue<int>() is int id && !savedIds.Contains(id))
+                        savedSegments.Add(new JsonObject { ["id"] = id, ["stop"] = 0 });
+                }
+            }
+        }
         await PostStateAsync(_http, restore);
         _saved = null;
         Owners.TryRemove(new KeyValuePair<string, WledDevice>(DeviceKey, this));

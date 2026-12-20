@@ -12,6 +12,8 @@ namespace ScreenSync.App;
 
 public partial class MainWindow : Window
 {
+    private enum Page { AmbientLighting, GameIntegration, MusicSync }
+    private Page _page;
     private Settings _settings = SettingsStore.Load();
     private WledDevice? _device;
     private LightingSession? _session;
@@ -40,19 +42,25 @@ public partial class MainWindow : Window
         BrightestSlider.Value = _settings.BrightestPercent;
         TrimSlider.Value = _settings.TrimPercent;
         DisplayText.Text = GetDisplaySummary();
-        GameIntegrationPage.Configure(_settings.GameIntegration, integration => { _settings = _settings with { GameIntegration = integration }; if (_initialized) SaveSettings(); });
+        GameIntegrationPage.Configure(_settings.GameIntegration, integration =>
+        {
+            _settings = _settings with { GameIntegration = integration };
+            if (_initialized) SaveSettings();
+        });
         GameIntegrationPage.StateChanged += state => { SetIndicator(GameIntegrationLive, state); RefreshSidebar(); };
+        MusicSyncPage.Configure(_settings.MusicSyncOutputs, music => { _settings = _settings with { MusicSyncOutputs = music, MusicSync = music[0] }; SaveSettings(); });
+        MusicSyncPage.StateChanged += state => { SetIndicator(MusicSyncLive, state); RefreshSidebar(); };
         Loaded += (_, _) => GameIntegrationPage.StartMonitoring();
         _initialized = true;
         Settings_Changed(this, new RoutedEventArgs());
-        RefreshRegion(); RefreshControls(); SetPage(false);
+        RefreshRegion(); RefreshControls(); SetPage(Page.AmbientLighting);
         Closing += Window_Closing;
         SourceInitialized += (_, _) =>
         {
             int dark = 1;
             DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(this).Handle, 20, ref dark, sizeof(int));
         };
-        Closed += (_, _) => { GameIntegrationPage.Dispose(); _lifetime.Cancel(); _lifetime.Dispose(); _device?.Dispose(); };
+        Closed += (_, _) => { GameIntegrationPage.Dispose(); MusicSyncPage.Dispose(); _lifetime.Cancel(); _lifetime.Dispose(); _device?.Dispose(); };
     }
 
     private void RefreshControls()
@@ -248,30 +256,48 @@ public partial class MainWindow : Window
         RefreshControls();
         _sessionCancellation?.Cancel();
         var gameIntegrationShutdown = GameIntegrationPage.ShutdownAsync();
+        var musicSyncShutdown = MusicSyncPage.ShutdownAsync();
         while (_connecting) await Task.Delay(25);
         if (_runTask is { } task) await task;
         if (_restoreFailed) { await RetryRestoreAsync(); }
         bool gameIntegrationRestored = await gameIntegrationShutdown;
-        if (!_restoreFailed && gameIntegrationRestored) { _allowClose = true; Close(); }
-        else { _closing = false; GameIntegrationPage.StartMonitoring(); RefreshControls(); Message("The app remains open so you can retry restoring WLED after reconnecting the device.", true); }
+        bool musicSyncRestored = await musicSyncShutdown;
+        if (!_restoreFailed && gameIntegrationRestored && musicSyncRestored) { _allowClose = true; Close(); }
+        else
+        {
+            _closing = false;
+            GameIntegrationPage.StartMonitoring();
+            MusicSyncPage.ResumeControls();
+            if (!musicSyncRestored) SetPage(Page.MusicSync);
+            RefreshControls();
+            Message("The app remains open so you can retry restoring WLED after reconnecting the device.", true);
+        }
     }
 
-    private void AmbientNav_Click(object sender, RoutedEventArgs e) => SetPage(false);
-    private void GameIntegrationNav_Click(object sender, RoutedEventArgs e) => SetPage(true);
-    private void SetPage(bool integration)
+    private void AmbientNav_Click(object sender, RoutedEventArgs e) => SetPage(Page.AmbientLighting);
+    private void GameIntegrationNav_Click(object sender, RoutedEventArgs e) => SetPage(Page.GameIntegration);
+    private void MusicSyncNav_Click(object sender, RoutedEventArgs e) => SetPage(Page.MusicSync);
+    private void SetPage(Page page)
     {
-        AmbientPage.Visibility = integration ? Visibility.Collapsed : Visibility.Visible;
-        GameIntegrationPage.Visibility = integration ? Visibility.Visible : Visibility.Collapsed;
-        AmbientNav.BorderBrush = integration ? (Brush)FindResource("Line") : (Brush)FindResource("Accent");
-        GameIntegrationNav.BorderBrush = integration ? (Brush)FindResource("Accent") : (Brush)FindResource("Line");
+        _page = page;
+        AmbientPage.Visibility = page == Page.AmbientLighting ? Visibility.Visible : Visibility.Collapsed;
+        GameIntegrationPage.Visibility = page == Page.GameIntegration ? Visibility.Visible : Visibility.Collapsed;
+        MusicSyncPage.Visibility = page == Page.MusicSync ? Visibility.Visible : Visibility.Collapsed;
+        AmbientNav.BorderBrush = (Brush)FindResource(page == Page.AmbientLighting ? "Accent" : "Line");
+        GameIntegrationNav.BorderBrush = (Brush)FindResource(page == Page.GameIntegration ? "Accent" : "Line");
+        MusicSyncNav.BorderBrush = (Brush)FindResource(page == Page.MusicSync ? "Accent" : "Line");
+        if (page == Page.MusicSync) MusicSyncPage.ShowPage();
+        if (page == Page.GameIntegration) GameIntegrationPage.ShowPage();
         RefreshSidebar();
     }
     private void RefreshSidebar()
     {
-        bool integration = GameIntegrationPage.Visibility == Visibility.Visible;
-        SidebarTitle.Text = integration ? "Game Integration" : "Ambient Lighting";
-        SidebarDevice.Text = integration ? GameIntegrationPage.DeviceSummary : _device is null ? "WLED · disconnected" : DeviceText.Text;
-        SidebarDescription.Text = integration ? "RPM + race flags" : "Individual LED colors";
+        (SidebarTitle.Text, SidebarDevice.Text, SidebarDescription.Text) = _page switch
+        {
+            Page.GameIntegration => ("Game Integration", GameIntegrationPage.DeviceSummary, "RPM + race flags"),
+            Page.MusicSync => ("Music Sync", MusicSyncPage.DeviceSummary, "Windows playback audio"),
+            _ => ("Ambient Lighting", _device is null ? "WLED · disconnected" : DeviceText.Text, "Individual LED colors")
+        };
     }
     private static void SetIndicator(System.Windows.Controls.TextBlock indicator, string state)
     {

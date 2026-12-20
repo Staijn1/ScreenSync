@@ -1,6 +1,6 @@
 # ScreenSync
 
-Windows lighting for a sim-racing cockpit, with two independent WLED outputs in a native WPF dashboard. **Ambient Lighting** samples a desktop rectangle. **Game Integration** displays RPM and race flags for Assetto Corsa, Assetto Corsa Competizione, and Assetto Corsa EVO. Either output can run independently.
+Windows lighting for a sim-racing cockpit, with two WLED strips in a native WPF dashboard. **Ambient Lighting** samples a desktop rectangle. **Game Integration** displays RPM and race flags for Assetto Corsa, Assetto Corsa Competizione, and Assetto Corsa EVO. **Music Sync** uses Windows playback audio with a WLED sound-reactive preset on either strip. Each WLED controller can run one ScreenSync mode at a time.
 
 ## Run
 
@@ -38,7 +38,7 @@ Saved settings live in `%LOCALAPPDATA%\ScreenSync\settings.json`; existing Ambie
 
 ## Game Integration
 
-1. Open **Game Integration**, enter the other WLED's address and connect. Game Integration needs at least two LEDs and no screen capture region.
+1. Open **Game Integration**, select a discovered WLED by name or enter its address, then click **Connect to WLED**. Use **Find devices** to refresh the list. Game Integration needs at least two LEDs and no screen capture region.
 2. Leave **Game** on **Automatic** or select your title. Run the game on the same Windows PC. EVO support uses the shared-memory feed introduced in Early Access 0.6. Reading telemetry requires no plugin, UDP broadcast configuration, or internet connection. If several supported games are open, select **Assetto Corsa EVO** explicitly to use its feed. Close one of AC or ACC before using the other, since they share map names.
 3. Choose **Start Game Integration**. It waits without taking over WLED until fresh, live driving telemetry arrives. Each navigation entry displays OFF, WAITING, LIVE or ERROR independently. LIVE means frames are being sent, not that the UDP receiver has acknowledged them.
 4. The default strip split is 50% RPM / 50% flags, each capped at 20% brightness. Adjust the split, swap sides, reverse the LED direction, or select centre-out / left-to-right RPM fill. No flag replaces the RPM area. No active flag means that area is dark.
@@ -48,6 +48,18 @@ Saved settings live in `%LOCALAPPDATA%\ScreenSync\settings.json`; existing Ambie
 8. The visual preview and flag selector do not contact WLED. **Test LEDs** explicitly takes temporary Game Integration ownership for 23 seconds, cycles RPM and every supported flag, and restores afterward; **Stop test** beside it ends the test early and restores the previous WLED state. The selected visual preview flag does not change game-driven output.
 
 AC exposes blue, yellow, black, white, chequered and penalty flags. ACC additionally exposes green, orange, global red and separate global/sector flags. EVO supplies driver and global flags. ScreenSync uses yellow for EVO's slippery-surface caution and purple for its black-and-white warning. Chequered alternates white/dark LEDs, black uses a small white marker, and orange has a dark centre. Priority is global red → driver flag → other globals. ACC sector-only yellow lights the corresponding dim third when no higher-priority flag is present. Flags appear when the game reports them.
+
+## Music Sync
+
+1. On the controller you want to use, enable WLED **Audio Reactive** in **Receive** mode and save a preset that uses an Audio Reactive effect or palette. Use a preset that turns the strip on at your preferred brightness.
+2. Open **Music Sync** and select a discovered WLED device. Its presets load automatically. Use **Find devices** to refresh the device list or **Enter a WLED address** if your controller does not appear. Select a Windows playback output and choose a preset.
+3. Enter the controller's Audio Sync UDP port (default `11988`). ScreenSync sends Audio Sync directly to the selected controller. Both strips can use the same receive port.
+4. Start **Music Sync**. It uses playback loopback, so voices in the room do not enter the analysis. Calls, games, and notifications already playing through the selected output are part of its mix. The spectrum shows the 16 frequency bands with display smoothing. Adjust the preset, primary color, gain, squelch, playback output, or UDP port during playback. Press Enter or leave the port field to apply a new port. Select **ⓘ** beside a preset to see what the saved effects respond to and how they look.
+5. Use **Add output** to run Music Sync on another WLED with its own preset and settings. Different controllers can also run different ScreenSync modes. Stopping an output restores that controller's previous WLED state.
+
+The analysis follows WLED App v8.1.0-beta.1, including its 16 GEQ bands, gain, squelch, and Normal, Vivid, and Lazy automatic gain modes. [WLED Audio Reactive setup](https://kno.wled.ge/advanced/audio-reactive/) · [WLED App beta implementation](https://github.com/Moustachauve/WLED-App/tree/v8.1.0-beta.1/shared/src/commonMain/kotlin/ca/cgagnier/wlednativeandroid/service/soundsync)
+
+The preset popup uses the controller's effect names and metadata with the detailed descriptions in [the WLED effect guide](docs/wled-effect-research.md). Edit the Markdown table to update the bundled descriptions. Use the exact name reported by WLED and avoid pipe characters inside table cells.
 
 ## Logging
 

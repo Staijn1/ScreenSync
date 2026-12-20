@@ -326,6 +326,16 @@ var migratedJson = JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(migr
 Check(migratedJson.ContainsKey(nameof(Settings.GameIntegration)) && !migratedJson.ContainsKey("Desk"), "Saved settings emit only the functional GameIntegration key");
 previousJson[nameof(Settings.GameIntegration)] = System.Text.Json.JsonSerializer.SerializeToNode(new GameIntegrationSettings { Host = "current.local" });
 Check(SettingsStore.Parse(previousJson.ToJsonString()).GameIntegration.Host == "current.local", "The current settings key takes priority when both schema versions are present");
+var migratedMusic = SettingsStore.Parse("""{"Host":"ambient.local","GameIntegration":{"Host":"game.local"},"MusicSync":{"UseGameStrip":true,"Preset":12}}""");
+Check(migratedMusic.MusicSync is { Host: "game.local", Preset: 12 }, "The previous Music Sync strip choice migrates to a standalone WLED address");
+Check(migratedMusic.MusicSyncOutputs is [{ Host: "game.local", Preset: 12 }], "Existing Music Sync settings migrate to the first output");
+var twoMusicOutputs = SettingsStore.Parse("""{"MusicSyncOutputs":[{"Host":"desk.local","Preset":12},{"Host":"ceiling.local","Preset":18,"GainMode":2}]}""");
+Check(twoMusicOutputs.MusicSyncOutputs is
+    [{ Host: "desk.local", Preset: 12 }, { Host: "ceiling.local", Preset: 18, GainMode: MusicGainMode.Vivid }],
+    "Music Sync preserves independent settings for two outputs");
+var discoveredWled = new WledTarget("192.0.2.1", "Desk", "desk.local");
+Check(discoveredWled.Matches("DESK.local.") && discoveredWled.Matches("192.0.2.1") && !discoveredWled.Matches("ceiling.local"),
+    "Discovery matches a saved WLED hostname or IPv4 address to the same device");
 
 var source = new SimulatedTelemetry { Value = new("run1", true, raceFrame, "Live driving") };
 var output = new SimulatedOutput();
@@ -366,17 +376,132 @@ using (var integration = new GameIntegrationController(gameIntegrationSettings, 
     integration.Stop(); await integration.StepAsync();
     Check(!output.HasSavedState && !integration.Snapshot().Testing, "Stopping an LED test restores Game Integration");
 }
-using (var firstHandler = new FakeWled())
-using (var secondHandler = new FakeWled())
-using (var first = new WledDevice(new HttpClient(firstHandler) { BaseAddress = new Uri("http://same-controller.invalid/") }, new UdpClient()))
-using (var second = new WledDevice(new HttpClient(secondHandler) { BaseAddress = new Uri("http://same-controller.invalid/") }, new UdpClient()))
+var modeStarts = new (string Name, Func<WledDevice, Task> Start)[]
 {
-    await first.BeginAsync(CancellationToken.None);
-    try { await second.BeginAsync(CancellationToken.None); throw new Exception("Expected duplicate controller refusal"); }
-    catch (InvalidOperationException) { Check(secondHandler.Posts.Count == 0, "Two outputs cannot acquire the same physical WLED controller"); }
+    ("Ambient Lighting", device => device.BeginAsync(CancellationToken.None)),
+    ("Game Integration", device => device.BeginAsync(CancellationToken.None)),
+    ("Music Sync", device => device.BeginMusicAsync(12, CancellationToken.None))
+};
+foreach (var active in modeStarts)
+foreach (var competing in modeStarts.Where(mode => mode.Name != active.Name))
+{
+    using var firstHandler = new FakeWled();
+    using var secondHandler = new FakeWled();
+    using var first = new WledDevice(new HttpClient(firstHandler) { BaseAddress = new Uri("http://192.0.2.1/") }, new UdpClient());
+    using var second = new WledDevice(new HttpClient(secondHandler) { BaseAddress = new Uri("http://192.0.2.1/") }, new UdpClient());
+    await active.Start(first);
+    try { await competing.Start(second); throw new Exception("Expected duplicate controller refusal"); }
+    catch (InvalidOperationException ex) when (ex.Message.Contains("already in use"))
+    {
+        Check(first.HasSavedState && firstHandler.Posts.Count == 1 && !second.HasSavedState && secondHandler.Posts.Count == 0,
+            $"{competing.Name} cannot change a strip owned by {active.Name}");
+    }
     await first.RestoreAsync();
-    await second.BeginAsync(CancellationToken.None); await second.RestoreAsync();
-    Check(secondHandler.Posts.Count == 2, "Restoration releases controller ownership for another output");
+    await competing.Start(second);
+    await second.RestoreAsync();
+    Check(secondHandler.Posts.Count == 2, $"{competing.Name} can start after {active.Name} restores the strip");
+}
+using (var musicHandler = new FakeWled())
+using (var ambientHandler = new FakeWled())
+using (var musicDevice = new WledDevice(new HttpClient(musicHandler) { BaseAddress = new Uri("http://192.0.2.1/") }, new UdpClient()))
+using (var ambientDevice = new WledDevice(new HttpClient(ambientHandler) { BaseAddress = new Uri("http://192.0.2.2/") }, new UdpClient()))
+{
+    var presets = await musicDevice.ReadPresetsAsync(CancellationToken.None);
+    Check(presets.Select(preset => (preset.Id, preset.Name)).SequenceEqual([(250, "Last preset"), (199, "Preset 199"), (12, "Spectrum")]) &&
+        musicHandler.Posts.Count == 0,
+        "Music Sync sorts all saved presets by display name, including sparse and unnamed slots");
+    var spectrumPreset = presets.Single(preset => preset.Id == 12);
+    Check(presets.Where(preset => !preset.RequiresMatrix).Select(preset => preset.Id).SequenceEqual([250, 199]) &&
+        !new WledPresetEffect(252, "Strip and matrix", "Speed;;;12f").RequiresMatrix,
+        "Music Sync hides 2D-only presets, including mixed presets that contain a 2D-only effect, while keeping strip-compatible effects");
+    Check(spectrumPreset.Effects.Select(effect => effect.Name).SequenceEqual(["GEQ", "Juggles"]) &&
+        WledEffectGuide.Describe(spectrumPreset.Effects[0]) is { Layout: "Requires a 2D matrix.", Audio: var geqAudio } &&
+        geqAudio.Contains("bass to treble"),
+        "Effect help uses active segment effect IDs, including multi-effect presets, and WLED's layout flag");
+    Check(WledEffectGuide.Describe(presets.Single(preset => preset.Id == 199).Effects.Single()).Description.Contains("travels outward"),
+        "Effect help identifies DJ Light by the controller's effect name even when the preset has no name");
+    var firmwareOnly = WledEffectGuide.Describe(new(251, "Example", "Travel speed,!,Fade;;!;2v"));
+    Check(firmwareOnly.Audio == "Overall volume." && firmwareOnly.Layout == "Requires a 2D matrix." &&
+        firmwareOnly.Controls == "Travel speed, Fade", "Unlisted effects use the controller's metadata without inventing a description");
+    Check(WledEffectGuide.ParseCatalog(File.ReadLines(Path.Combine(AppContext.BaseDirectory, "wled-effect-research.md"))).Count == 37,
+        "The bundled WLED effect guide covers all 37 installed reactive effects");
+    await musicDevice.BeginMusicAsync(12, CancellationToken.None);
+    await ambientDevice.BeginAsync(CancellationToken.None);
+    var applied = musicHandler.Posts.Single();
+    Check(musicDevice.HasSavedState && ambientDevice.HasSavedState && applied["ps"]!.GetValue<int>() == 12 &&
+        applied["udpn"]!["nn"]!.GetValue<bool>() && applied["live"] is null, "Music Sync applies its preset locally while another strip runs Ambient Lighting");
+    await musicDevice.ChangeMusicPresetAsync(13, CancellationToken.None);
+    Check(musicDevice.HasSavedState && musicHandler.Posts[^1]["ps"]!.GetValue<int>() == 13,
+        "Music Sync switches presets under the original controller ownership");
+    await musicDevice.ChangeMusicColorAsync(0, new(18, 220, 91), CancellationToken.None);
+    Check(musicDevice.HasSavedState && musicHandler.Posts[^1]["seg"]!["col"]![0]![1]!.GetValue<int>() == 220 &&
+        musicHandler.Posts[^1]["udpn"]!["nn"]!.GetValue<bool>(),
+        "A live color write targets the primary color without broadcasting or replacing the saved state");
+    musicHandler.ExtraSegment = true;
+    await musicDevice.RestoreAsync();
+    await ambientDevice.RestoreAsync();
+    var musicRestored = musicHandler.Posts[^1];
+    Check(musicRestored["seg"]![0]!["fx"]!.GetValue<int>() == 9 && musicRestored["ps"] is null &&
+        musicRestored["seg"]![1]!["id"]!.GetValue<int>() == 1 && musicRestored["seg"]![1]!["stop"]!.GetValue<int>() == 0 &&
+        musicRestored["udpn"]!["nn"]!.GetValue<bool>(), "Music Sync restores captured segments and removes preset-added segments without notifying the other strip");
+}
+{
+    long clock = 0;
+    var analysis = new AudioSyncAnalysis(48000, () => clock);
+    byte[] packet = new byte[AudioSyncAnalysis.PacketSize];
+    analysis.WritePacket(packet);
+    Check(packet.Length == 44 && packet.AsSpan(0, 6).SequenceEqual("00002\0"u8) && packet[17] == 1 &&
+        packet[18..34].All(value => value == 0) && BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(36)) == 0.001f,
+        "Audio Sync sends the WLED beta's correctly framed silent v2 packet");
+
+    var samples = new float[8192];
+    for (int i = 0; i < samples.Length / 2; i++)
+        samples[i * 2] = samples[i * 2 + 1] = 0.3f * MathF.Sin(2 * MathF.PI * 1000 * i / 48000);
+    analysis.Add(samples, 2);
+    analysis.WritePacket(packet);
+    Check(BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(8)) > 0 &&
+        Math.Abs(BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(40)) - 1000) < 24 &&
+        packet[18 + 7] > 100 && packet[18] == 0 && packet[17] == 2,
+        "A 1 kHz stereo playback signal produces volume and WLED GEQ band 7");
+    clock = 150;
+    analysis.WritePacket(packet);
+    Check(BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(8)) == 0, "Audio Sync stops reporting new peaks when WASAPI goes idle");
+    for (int i = 0; i < 50; i++)
+    {
+        clock += 20;
+        analysis.WritePacket(packet);
+    }
+    Check(BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(12)) == 0 && packet[18..34].All(level => level == 0),
+        "Silence clears the last spectrum when WASAPI stops delivering samples");
+
+    analysis.UpdateTuning(new() { Gain = 0.1f, Squelch = 0 });
+    analysis.Add(samples, 2);
+    clock += 20;
+    analysis.WritePacket(packet);
+    float quiet = BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(8));
+    analysis.UpdateTuning(new() { Gain = 1, Squelch = 0 });
+    analysis.Add(samples, 2);
+    clock += 20;
+    analysis.WritePacket(packet);
+    Check(quiet > 0 && BinaryPrimitives.ReadSingleLittleEndian(packet.AsSpan(8)) > quiet * 5,
+        "Live gain edits affect the same audio analyzer without restarting capture");
+}
+Check(Math.Abs(ScreenSync.App.AudioSpectrum.Smooth(0, 1, 1000d / 60) - 0.55) < 0.001 &&
+    Math.Abs(ScreenSync.App.AudioSpectrum.Smooth(1, 0, 1000d / 60) - 0.80) < 0.001,
+    "Spectrum display uses WLED's asymmetric rise and fall rates");
+using (var firstMusicHandler = new FakeWled())
+using (var secondMusicHandler = new FakeWled())
+using (var firstMusic = new WledDevice(new HttpClient(firstMusicHandler) { BaseAddress = new Uri("http://192.0.2.1/") }, new UdpClient()))
+using (var secondMusic = new WledDevice(new HttpClient(secondMusicHandler) { BaseAddress = new Uri("http://192.0.2.2/") }, new UdpClient()))
+{
+    await firstMusic.BeginMusicAsync(12, CancellationToken.None);
+    await secondMusic.BeginMusicAsync(25, CancellationToken.None);
+    await firstMusic.ChangeMusicPresetAsync(13, CancellationToken.None);
+    await firstMusic.RestoreAsync();
+    Check(firstMusicHandler.Posts[1]["ps"]!.GetValue<int>() == 13 && !firstMusic.HasSavedState &&
+        secondMusicHandler.Posts.Single()["ps"]!.GetValue<int>() == 25 && secondMusic.HasSavedState,
+        "Two Music Sync outputs keep their own presets and can stop independently");
+    await secondMusic.RestoreAsync();
 }
 // Exercise real Windows named mappings under isolated test names, never the
 // game's maps, with a deterministic process probe and clock.
@@ -670,11 +795,22 @@ sealed class FakeWled : HttpMessageHandler
     public List<JsonObject> Posts { get; } = [];
     public bool FailNextRestore { get; set; }
     public bool Live { get; set; }
+    public bool ExtraSegment { get; set; }
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         if (request.Method == HttpMethod.Get)
-            return new(HttpStatusCode.OK) { Content = new StringContent(request.RequestUri!.AbsolutePath.EndsWith("info")
-                ? $"{{\"live\":{Live.ToString().ToLowerInvariant()}}}" : "{\"on\":false,\"bri\":77,\"transition\":7,\"lor\":2,\"ps\":3,\"seg\":[{\"id\":0,\"fx\":9}]}") };
+        {
+            string json = request.RequestUri!.AbsolutePath switch
+            {
+                "/json/info" => $"{{\"live\":{Live.ToString().ToLowerInvariant()}}}",
+                "/presets.json" => """{"0":{},"250":{"n":"Last preset","seg":{"fx":130}},"12":{"n":"Spectrum","seg":[{"fx":139},{"fx":130},{"fx":159,"on":false},{"fx":160,"stop":0}]},"195":{},"199":{"seg":{"fx":159}}}""",
+                "/json/eff" => EffectList("Juggles", "GEQ", "DJ Light"),
+                "/json/fxdata" => EffectList("!,# of balls;!,!;!;01v", "Fade speed,Ripple decay;!;!;2f", "Speed;;;01f"),
+                "/json/state" when ExtraSegment => """{"on":true,"seg":[{"id":0,"fx":139},{"id":1,"fx":140}]}""",
+                _ => """{"on":false,"bri":77,"transition":7,"lor":2,"ps":3,"seg":[{"id":0,"fx":9}]}"""
+            };
+            return new(HttpStatusCode.OK) { Content = new StringContent(json) };
+        }
         // The controller rejects chunked JSON POSTs. Check framing before reading:
         // reading/buffering JsonContent here would hide the production failure.
         if (request.Content?.Headers.ContentLength is null)
@@ -682,5 +818,14 @@ sealed class FakeWled : HttpMessageHandler
         Posts.Add(JsonNode.Parse(await request.Content.ReadAsStringAsync(token))!.AsObject());
         if (FailNextRestore) { FailNextRestore = false; return new(HttpStatusCode.ServiceUnavailable); }
         return new(HttpStatusCode.OK) { Content = new StringContent("{\"success\":true}") };
+    }
+
+    private static string EffectList(string juggles, string geq, string djLight)
+    {
+        var effects = new string?[160];
+        effects[130] = juggles;
+        effects[139] = geq;
+        effects[159] = djLight;
+        return System.Text.Json.JsonSerializer.Serialize(effects);
     }
 }
